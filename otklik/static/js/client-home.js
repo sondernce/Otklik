@@ -12,8 +12,8 @@ window.ClientHome = (() => {
   specialist.hidden=!item;
   if(!item){specialist.replaceChildren();meeting.classList.add('empty-meeting-frame');meeting.innerHTML='<p class="eyebrow">Начнём с вашего запроса</p><h2>Найдите того, с кем можно быть собой</h2><p>Ответьте на несколько вопросов — мы поможем сориентироваться в выборе психолога.</p><a class="primary" href="/">Подобрать психолога</a><p class="micro">Можно пока не знать, о чём хочется поговорить.</p>';return;}
   meeting.classList.remove('empty-meeting-frame');
-  const photo=typeof item.psychologist_photo==='string'&&/^data:image\/(png|jpeg|webp);base64,/.test(item.psychologist_photo)?item.psychologist_photo:'';
-  const portrait=photo?`<img src="${e(photo)}" alt="Фото ${e(item.psychologist_name)}">`:`<div class="meeting-photo-fallback" aria-label="Фотография пока не добавлена">${e(item.psychologist_name.split(/\s+/).slice(0,2).map(x=>x[0]).join(''))}</div>`;
+  const photo=typeof item.psychologist_photo==='string'&&/^\/api\/photos\/client\/[A-Za-z0-9]{1,50}\/[a-f0-9]{64}$/.test(item.psychologist_photo)?item.psychologist_photo:'';
+  const portrait=photo?`<img src="${e(photo)}" decoding="async" alt="Фото ${e(item.psychologist_name)}">`:`<div class="meeting-photo-fallback" aria-label="Фотография пока не добавлена">${e(item.psychologist_name.split(/\s+/).slice(0,2).map(x=>x[0]).join(''))}</div>`;
   specialist.innerHTML=`<div class="meeting-person">${portrait}<div><p class="subtle-label">Ваш психолог</p><h2>${e(item.psychologist_name)}</h2><p class="subtext">${e(item.psychologist_approach||'')}</p><a class="text-button compact" href="/?psychologist=${encodeURIComponent(item.profile_id)}">О специалисте</a></div></div>`;
   const confirmed=item.status==='confirmed';
   const attrs=`data-home-appointment="${e(item.id)}"`;

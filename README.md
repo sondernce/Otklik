@@ -8,6 +8,10 @@
 - [Почтовая очередь и локальная проверка](docs/email.md).
 - [Обзор и журналы администратора](docs/admin-monitoring.md).
 - [Запуск и диагностика ошибок](docs/local-diagnostics.md).
+- [Подготовка публичного режима](docs/public-mode.md).
+- [Нагрузочные проверки](docs/load-testing.md).
+- [Каталог, страницы истории и календарь](docs/pagination.md).
+- [Фотографии и права доступа](docs/photos.md).
 - [Проверка текущих сценариев](docs/workflow-review.md).
 - [Сравнение и объединение загруженной версии](docs/integration-report.md).
 - [Описание проекта](project-description.md).

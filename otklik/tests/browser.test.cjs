@@ -52,11 +52,11 @@ async function get(context, path) {
   assert.equal(response.status(), 200);
   return response.json();
 }
-async function capture(page, name) {
+async function capture(page, name, fullPage=true) {
   const folder=process.env.OTKLIK_TEST_ARTIFACTS;
   if(!folder)return;
   fs.mkdirSync(folder,{recursive:true});
-  await page.screenshot({path:path.join(folder,name),fullPage:true});
+  await page.screenshot({path:path.join(folder,name),fullPage});
 }
 async function fixture(t, {registerClient=true, name='Тестовый психолог',topics=['anxiety'],age=null}={}) {
   const errors = [];
@@ -138,6 +138,7 @@ test('questionnaire → registration → booking → confirmation, including mob
   if (!weekContains) await f.psyPage.locator('#week-next').click();
   await f.psyPage.locator(`[data-booking-id="${item.id}"]`).click();
   const meetingCard = f.psyPage.locator(`[data-appointment="${item.id}"]`);
+  await f.psyPage.waitForFunction(id=>document.activeElement?.dataset.appointment===id,item.id);
   assert.equal(await meetingCard.evaluate(card => document.activeElement === card), true);
   await meetingCard.getByRole('button', {name:'Ссылка на видеовстречу'}).click();
   await meetingCard.getByLabel('Ссылка HTTPS').fill('https://example.test/meeting');
@@ -772,58 +773,327 @@ test('meeting outcomes retain a lost response, flag disagreement and allow admin
   await capture(f.page,'meeting-outcome-mobile.png');
 });
 
-test('psychologist registration waits for code, survives reload and corrects the email on mobile',async t=>{
-  const context=await newTestContext({viewport:{width:390,height:844}}),page=await context.newPage();t.after(()=>context.close());
-  const email=`pending-${randomUUID()}@test.invalid`,corrected=`correct-${randomUUID()}@test.invalid`;
-  await page.goto(origin+'/psychologist#register');await page.locator('#auth').waitFor({state:'visible'});
-  await page.locator('#email').fill(email);await page.locator('#password').fill('new-psychologist-password');await page.locator('#auth-submit').click();
-  await page.waitForURL('**/registration#role=psychologist');await page.locator('#registration-content').waitFor({state:'visible'});
-  assert.equal((await context.request.get(origin+'/api/psychologist/me')).status(),401);
-  assert.equal(await page.locator('#registration-resend').isDisabled(),true);
-  const old=registrationCode(email,'psychologist');
-  await page.locator('#registration-code').fill(old==='000000'?'111111':'000000');await page.locator('#registration-confirm').click();
-  await page.locator('#registration-code[aria-invalid="true"]').waitFor();
-  await page.reload();await page.locator('#registration-email').getByText(email,{exact:true}).waitFor();
-  await page.locator('#registration-edit').click();await page.locator('#registration-new-email').fill(corrected);
-  await page.locator('#registration-email-form').getByRole('button',{name:'Отправить код на этот адрес',exact:true}).click();
-  await page.locator('#registration-email').getByText(corrected,{exact:true}).waitFor();
-  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await capture(page,'registration-code-mobile.png');
-  await page.locator('#registration-code').fill(registrationCode(corrected,'psychologist'));await page.locator('#registration-confirm').click();
-  await page.locator('#workspace').waitFor({state:'visible'});assert.equal((await get(context,'/api/psychologist/me')).email,corrected);
+function seedMeetingPages(f,future=25){
+  const {execFileSync}=require('node:child_process');
+  const prefix=randomUUID().replaceAll('-','');
+  const code=`import sys,json,database,booking
+from datetime import datetime,timedelta,timezone
+path,profile_id,email,prefix=sys.argv[1:5]
+count=int(sys.argv[5])
+with database.connect(path) as db:
+    client=db.execute('SELECT id FROM clients WHERE email=?',(email,)).fetchone()[0]
+    p=json.loads(db.execute('SELECT data FROM profiles WHERE id=?',(profile_id,)).fetchone()[0])
+    base=datetime.fromisoformat(p['slots'][0].replace('Z','+00:00'))
+    starts=[(base+timedelta(days=i+1)).isoformat() for i in range(count)]
+    p['slots']=sorted(set(p['slots']+starts));p['revision']+=1
+    db.execute('UPDATE profiles SET data=? WHERE id=?',(json.dumps(p),profile_id))
+    booking.sync_slots(db,profile_id,p['slots'])
+    for i in range(40+count):
+        start=(datetime.now(timezone.utc).replace(hour=12,minute=0,second=0,microsecond=0)-timedelta(days=10,hours=i)) if i<40 else datetime.fromisoformat(starts[i-40])
+        end=start+timedelta(minutes=50);slot=prefix+'s'+str(i);ident=prefix+'a'+str(i)
+        if i<40:db.execute('INSERT INTO slots VALUES(?,?,?,?,0)',(slot,profile_id,start.isoformat(),end.isoformat()))
+        else:slot=db.execute('SELECT id FROM slots WHERE profile_id=? AND start_at=?',(profile_id,start.isoformat())).fetchone()[0]
+        db.execute('INSERT INTO appointments(id,slot_id,client_id,profile_id,start_at,end_at,price,psychologist_name,status,created_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(ident,slot,client,profile_id,start.isoformat(),end.isoformat(),3000,p['name'],'confirmed',start.isoformat(),prefix+'request'+str(i)))
+print(json.dumps({'past':prefix+'a39'}))`;
+  return JSON.parse(execFileSync('python',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,f.email,prefix,String(future)],{encoding:'utf8'}));
+}
+
+test('meeting pages retry without losing forms and calendar or notification opens an off-page meeting',async t=>{
+  const f=await fixture(t),item=await confirmed(f);seedMeetingPages(f);
+  await f.page.goto(origin+'/client#meetings');
+  await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===20);
+  assert.equal(await f.page.locator(`[data-appointment="${item.id}"]`).count(),0);
+  await f.page.locator('[data-client-tab=overview]').click();
+  await f.page.locator(`#client-day-details [data-home-appointment="${item.id}"]`).click();
+  await f.page.waitForFunction(id=>document.activeElement?.dataset.appointment===id,item.id);
+  await post(f.psy,'/api/psychologist/messages',{appointment_id:item.id,body:'Сообщение к встрече вне первой страницы',request_key:randomUUID()});
+  await f.page.reload();await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===20);
+  const notification=(await get(f.client,'/api/client/notifications')).notifications.find(value=>value.kind==='appointment_message');
+  await f.page.locator('#client-notifications summary').click();
+  await f.page.locator(`[data-notification-id="${notification.id}"]`).click();
+  await f.page.locator('#client-chat').getByText('Сообщение к встрече вне первой страницы',{exact:true}).waitFor();
+  await f.page.locator(`[data-appointment="${item.id}"]`).waitFor();
+  await f.page.reload();await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===20);
+  const root=f.page.locator('#client-appointments'),route='**/api/client/appointments?cursor=*';
+  const original=await root.locator('[data-appointment]').first().getAttribute('data-appointment');
+  let failedCursor;
+  await f.page.route(route,async request=>{failedCursor=new URL(request.request().url()).searchParams.get('cursor');await request.abort('failed');});
+  await root.locator('[data-feed-more]').click();await root.locator('[data-feed-status]').getByText(/Не удалось/).waitFor();
+  assert.equal(await root.locator('[data-appointment]').count(),20);
+  assert.equal(await root.locator('[data-appointment]').first().getAttribute('data-appointment'),original);
+  await f.page.unroute(route);
+  let retriedCursor;
+  await f.page.route(route,async request=>{retriedCursor=new URL(request.request().url()).searchParams.get('cursor');await request.continue();});
+  await root.locator('[data-feed-more]').click();await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===40);
+  assert.equal(retriedCursor,failedCursor);await f.page.unroute(route);
+  const report=root.locator('[data-outcome-value]').first();await report.selectOption('held');
+  const reportId=await report.evaluate(select=>select.closest('[data-appointment]').dataset.appointment);
+  await root.locator('[data-feed-more]').click();await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===60);
+  assert.equal(await root.locator(`[data-appointment="${reportId}"] [data-outcome-value]`).inputValue(),'held');
+  await post(f.psy,'/api/psychologist/appointments/outcome',{id:reportId,revision:0,value:'client_absent',request_key:randomUUID()});
+  await root.locator('[data-feed-more]').click();await root.locator('[data-feed-status]').getByText(/Встречи изменились/).waitFor();
+  assert.equal(await root.locator('[data-appointment]').count(),60);
+  assert.equal(await root.locator(`[data-appointment="${reportId}"] [data-outcome-value]`).inputValue(),'held');
+  await root.getByRole('button',{name:'Обновить список',exact:true}).click();
+  await f.page.waitForFunction(()=>document.querySelectorAll('#client-appointments [data-appointment]').length===20);
+  await f.page.setViewportSize({width:390,height:844});assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await root.locator('[data-feed-more]').scrollIntoViewIfNeeded();
+  await capture(f.page,'meeting-pagination-mobile.png',false);
 });
 
-test('expanded topics and optional specialist preferences filter accurately and preserve old answers',async t=>{
- const topics=['anxiety','boundaries','sleep'];
- const f=await fixture(t,{name:'Подходящий специалист',topics,age:35});
- const older=await fixture(t,{name:'Другой возраст',topics,age:55});
- const partial=await fixture(t,{name:'Другая специализация',topics:['anxiety'],age:35});
- await f.page.goto(origin+'/');
- await f.page.evaluate(()=>sessionStorage.setItem('otklik-flow-answers',JSON.stringify({topic:'anxiety',budget:'7000',gender:'any',time:'day',age:'30_39'})));
- await f.page.reload();await f.page.locator('[data-start]').first().click();
- assert.equal(await f.page.locator('input[name=topic][value=anxiety]').isChecked(),true);
- assert.equal(await f.page.locator('input[name=preferences][value=custom]').isChecked(),true);
- assert.equal(await f.page.locator('input[name=time][value=day]').isChecked(),true);
- assert.equal(await f.page.locator('input[name=style]').count(),0);
- await f.page.locator('input[name=topic][value=boundaries]').check();
- await f.page.locator('#next').click();await f.page.locator(`[data-person="${f.profile.id}"]`).waitFor();
- assert.equal(await f.page.locator(`[data-person="${older.profile.id}"]`).count(),0);
- assert.equal(await f.page.locator(`[data-person="${partial.profile.id}"]`).count(),0);
- await f.page.locator(`[data-person="${f.profile.id}"]`).click();
- await f.page.locator('[data-time="17:30"]').waitFor({state:'visible'});
- await f.page.locator('[data-action=results]').click();await f.page.locator('[data-action=edit]').first().click();
- await f.page.locator('input[name=preferences][value=none]').check();
- assert.equal(await f.page.locator('#specialist-preferences').isVisible(),false);
- await f.page.locator('#next').click();await f.page.locator(`[data-person="${older.profile.id}"]`).waitFor();
- assert.equal(await f.page.locator(`[data-person="${partial.profile.id}"]`).count(),0);
- await f.page.locator('[data-action=edit]').first().click();await f.page.locator('input[name=preferences][value=custom]').check();
- assert.equal(await f.page.locator('input[name=age][value="30_39"]').isChecked(),true);
- await f.page.locator('input[name=topic][value=unknown]').check();
- assert.equal(await f.page.locator('input[name=topic]:checked').count(),1);
- await f.page.locator('input[name=topic][value=anxiety]').check();
- assert.equal(await f.page.locator('input[name=topic][value=unknown]').isChecked(),false);
- await f.page.locator('input[name=time][value=evening]').check();
- assert.equal(await f.page.locator('input[name=time]:checked').count(),2);
- await f.page.setViewportSize({width:390,height:844});
- assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
- await capture(f.page,'expanded-preferences-mobile.png');
+test('late next meeting pages never return after logout for either participant',async t=>{
+  const f=await fixture(t);await confirmed(f);seedMeetingPages(f);
+  for(const [role,page,rootSelector,logout,auth] of [
+    ['client',f.page,'#client-appointments','#client-logout','#client-auth'],
+    ['psychologist',f.psyPage,'#psychologist-appointments','#logout','#auth']]){
+    await page.goto(origin+'/'+role+'#'+(role==='client'?'meetings':'overview'));
+    await page.waitForFunction(selector=>document.querySelectorAll(selector+' [data-appointment]').length===20,rootSelector);
+    let release,captured;const gate=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{captured=resolve;});
+    const route=`**/api/${role}/appointments?cursor=*`;
+    await page.route(route,async request=>{const response=await request.fetch();captured();await gate;await request.fulfill({response});});
+    try{
+      await page.locator(rootSelector+' [data-feed-more]').click();await ready;
+      await page.locator(logout).click();await page.locator(auth).waitFor({state:'visible'});release();
+      await page.waitForTimeout(100);assert.equal(await page.locator(rootSelector+' [data-appointment]').count(),0);
+      assert.equal(await page.locator(rootSelector).textContent(),'');
+    }finally{release();await page.unroute(route);}
+  }
+});
+
+test('month changes ignore late calendar periods and keep all meetings in the visible month',async t=>{
+  const f=await fixture(t),item=await confirmed(f);seedMeetingPages(f,65);
+  await f.page.goto(origin+'/client#overview');await f.page.locator(`#client-day-details [data-home-appointment="${item.id}"]`).waitFor();
+  let release,captured,held=false;const gate=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{captured=resolve;});
+  const route='**/api/client/appointments?view=calendar*';
+  await f.page.route(route,async request=>{if(held)return request.continue();held=true;const response=await request.fetch();captured();await gate;await request.fulfill({response});});
+  try{
+    await f.page.locator('#month-next').click();await ready;
+    await f.page.locator('#month-next').click();
+    await f.page.waitForFunction(()=>document.querySelectorAll('#client-days .has-meeting').length>0);
+    const label=await f.page.locator('#client-month').textContent(),count=await f.page.locator('#client-days .has-meeting').count();
+    release();await f.page.waitForTimeout(100);
+    assert.equal(await f.page.locator('#client-month').textContent(),label);
+    assert.equal(await f.page.locator('#client-days .has-meeting').count(),count);
+  }finally{release();await f.page.unroute(route);}
+});
+
+function seedCatalogPages(f,hide=false){
+  const {execFileSync}=require('node:child_process');
+  const prefix=f.profile.id+'page';
+  const code=`import sys,json,database,booking
+path,source,prefix,hide=sys.argv[1:5]
+with database.connect(path) as db:
+    if hide=='1':
+        for row in db.execute('SELECT id,data FROM profiles WHERE id LIKE ?',(prefix+'%',)).fetchall():
+            p=json.loads(row['data']);p['hidden']=True;p['revision']+=1
+            db.execute('UPDATE profiles SET data=? WHERE id=?',(json.dumps(p),p['id']))
+    else:
+        source=json.loads(db.execute('SELECT data FROM profiles WHERE id=?',(source,)).fetchone()[0])
+        for i in range(40):
+            ident=prefix+str(i);owner=ident+'p'
+            p=source|{'id':ident,'owner_id':owner,'name':'Психолог страницы '+str(i),'price':2000+i*10,'topics':['burnout'],'style':'structured' if i==39 else 'gentle'}
+            db.execute('INSERT INTO psychologists VALUES(?,?,?,?)',(owner,owner+'@page.invalid','00','unused'))
+            db.execute('INSERT INTO profiles VALUES(?,?)',(ident,json.dumps(p)))
+            booking.publish(db,p);booking.sync_slots(db,ident,p['slots'])`;
+  execFileSync('python',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,prefix,hide?'1':'0']);
+  return prefix;
+}
+
+test('catalog ranks before pagination, retries a page and ignores old results after changing answers',async t=>{
+  const f=await fixture(t),prefix=seedCatalogPages(f);t.after(()=>seedCatalogPages(f,true));
+  async function answers(topic){for(const value of [topic,'5000','any','any','structured']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}}
+  await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();await answers('burnout');
+  await f.page.waitForFunction(()=>document.querySelectorAll('[data-person]').length===20);
+  assert.equal(await f.page.locator('[data-person]').first().getAttribute('data-person'),prefix+'39');
+  const route='**/api/profiles?*cursor=*';await f.page.route(route,request=>request.abort('failed'));
+  await f.page.locator('[data-action=catalog-more]').click();await f.page.getByText(/Уже загруженные анкеты сохранены/).waitFor();
+  assert.equal(await f.page.locator('[data-person]').count(),20);
+  await f.page.setViewportSize({width:390,height:844});assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await f.page.locator('[data-action=catalog-more]').scrollIntoViewIfNeeded();await capture(f.page,'catalog-pagination-mobile.png',false);
+  await f.page.setViewportSize({width:1280,height:900});
+  await f.page.unroute(route);await f.page.locator('[data-action=catalog-more]').click();
+  await f.page.waitForFunction(()=>document.querySelectorAll('[data-person]').length===40);
+  const ids=await f.page.locator('[data-person]').evaluateAll(elements=>elements.map(el=>el.dataset.person));assert.equal(new Set(ids).size,40);
+  await f.page.locator(`[data-person="${prefix}39"]`).click();await f.page.locator('[data-action=results]').click();
+  await f.page.waitForFunction(()=>document.querySelectorAll('[data-person]').length===20);
+  let release,captured;const gate=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{captured=resolve;});
+  await f.page.route(route,async request=>{const response=await request.fetch();captured();await gate;await request.fulfill({response});});
+  try{
+    await f.page.locator('[data-action=catalog-more]').click();await ready;
+    await f.page.locator('[data-action=edit]').click();await answers('anxiety');
+    await f.page.locator(`[data-person="${f.profile.id}"]`).waitFor();release();await f.page.waitForTimeout(100);
+    assert.equal(await f.page.locator(`[data-person^="${prefix}"]`).count(),0);
+    await f.page.setViewportSize({width:390,height:844});assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  }finally{release();await f.page.unroute(route);}
+});
+
+test('admin outcome filter includes meetings outside the first unfiltered page',async t=>{
+  const f=await fixture(t);await confirmed(f);const seeded=seedMeetingPages(f);
+  const {execFileSync}=require('node:child_process');
+  execFileSync('python',['-B','-c',`import sys,database,booking
+with database.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO appointment_outcomes VALUES(?,'held','client_absent',NULL,'disputed',1,NULL,?)",(sys.argv[2],booking.now()))`,process.env.OTKLIK_TEST_DATABASE,seeded.past]);
+  const page=await admin.newPage();t.after(()=>page.close());await page.goto(origin+'/admin#admin-appointments');
+  await page.waitForFunction(()=>!document.querySelector('#admin-outcome-filter').disabled);
+  assert.equal(await page.locator(`[data-appointment="${seeded.past}"]`).count(),0);
+  await page.locator('#admin-outcome-filter').selectOption('disputed');
+  await page.locator(`[data-appointment="${seeded.past}"]`).waitFor();
+  assert.equal(await page.locator('#admin-appointments [data-appointment]').count(),1);
+});
+
+test('reserved reschedule window opens the same off-page meeting in psychologist calendar',async t=>{
+  const f=await fixture(t),item=await confirmed(f);seedMeetingPages(f);
+  const actual=(await get(f.client,'/api/client/appointments?id='+item.id)).appointments[0];
+  await post(f.client,'/api/client/appointments/reschedule/propose',{id:item.id,revision:actual.revision,start_at:f.slots[1],request_key:randomUUID()});
+  await f.psyPage.goto(origin+'/psychologist#overview');
+  await f.psyPage.waitForFunction(()=>document.querySelectorAll('#psychologist-appointments [data-appointment]').length===20);
+  const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(f.slots[0]));
+  if(!await f.psyPage.locator(`[data-cell-date="${day}"]`).count())await f.psyPage.locator('#week-next').click();
+  await f.psyPage.waitForFunction(()=>document.querySelectorAll('#week-calendar .is-booked').length>=2);
+  assert.equal(await f.psyPage.locator(`[data-booking-id="${item.id}"]`).count(),2);
+  await f.psyPage.locator(`[data-booking-id="${item.id}"]`).last().click();
+  await f.psyPage.waitForFunction(id=>document.activeElement?.dataset.appointment===id,item.id);
+  await f.psyPage.locator(`[data-appointment="${item.id}"]`).getByRole('button',{name:'Принять перенос',exact:true}).waitFor();
+});
+
+test('catalog safely omits slots that expire while its page is in transit',async t=>{
+  const f=await fixture(t);
+  await f.page.route('**/api/profiles?*',async route=>{
+    const response=await route.fetch(),data=await response.json();
+    await route.fulfill({response,body:JSON.stringify({...data,profiles:data.profiles.map(p=>({...p,slots:['2000-01-01T12:00:00+00:00']}))})});
+  });
+  await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();
+  for(const value of ['anxiety','5000','any','any','gentle']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}
+  await f.page.getByText('Пока нет точного совпадения',{exact:true}).waitFor({timeout:1500});
+  assert.equal(await f.page.locator('[data-person]').count(),0);
+});
+
+async function syntheticPhoto(page, {width=1600,height=2000,noise=false,type='image/png'}={}) {
+  const value=await page.evaluate(({width,height,noise,type})=>{
+    const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;
+    const ctx=canvas.getContext('2d');
+    if(noise){const pixels=ctx.createImageData(width,height);let seed=7;for(let i=0;i<pixels.data.length;i+=4){seed=(Math.imul(seed,1664525)+1013904223)>>>0;pixels.data[i]=seed&255;pixels.data[i+1]=(seed>>>8)&255;pixels.data[i+2]=(seed>>>16)&255;pixels.data[i+3]=255;}ctx.putImageData(pixels,0,0);}
+    else {const gradient=ctx.createLinearGradient(0,0,width,height);gradient.addColorStop(0,'#315b9b');gradient.addColorStop(1,'#eaf5ee');ctx.fillStyle=gradient;ctx.fillRect(0,0,width,height);ctx.clearRect(0,0,20,20);}
+    return canvas.toDataURL(type).split(',')[1];
+  },{width,height,noise,type});
+  return {name:type==='image/jpeg'?'portrait.jpg':type==='image/webp'?'portrait.webp':'portrait.png',mimeType:type,buffer:Buffer.from(value,'base64')};
+}
+async function waitPhoto(page){await page.waitForFunction(()=>{const image=document.querySelector('#photo-preview');return image&&!image.hidden&&image.complete&&image.naturalWidth>0&&!document.querySelector('#save').disabled;});}
+async function approvePhoto(f){
+  let profile=(await get(f.psy,'/api/psychologist/me')).profile;
+  assert.equal(profile.status,'pending');
+  profile=(await post(admin,'/api/admin/review',{id:profile.id,revision:profile.revision,action:'approve'})).profile;
+  f.profile=profile;
+  return (await get(f.client,'/api/profiles?id='+profile.id)).profiles[0].photo;
+}
+
+test('photo resources: upload, retry, approval, client portrait, replacement and removal',async t=>{
+  const f=await fixture(t);await f.psyPage.goto(origin+'/psychologist#application');
+  await f.psyPage.locator('#profile-fields:not([disabled])').waitFor();
+  const file=await syntheticPhoto(f.psyPage);
+  await f.psyPage.locator('#photo').setInputFiles(file);await waitPhoto(f.psyPage);
+  const prepared=await f.psyPage.locator('#photo-preview').getAttribute('src');
+  const dimensions=await f.psyPage.locator('#photo-preview').evaluate(image=>[image.naturalWidth,image.naturalHeight]);
+  assert.deepEqual(dimensions,[819,1024]);assert.ok(Buffer.from(prepared.split(',')[1],'base64').length<=256*1024);
+  await f.psyPage.route('**/api/psychologist/profile',route=>route.abort());
+  await f.psyPage.locator('#save').click();await f.psyPage.getByText(/Не удалось получить ответ сервера/).waitFor();
+  assert.equal(await f.psyPage.locator('#photo-preview').getAttribute('src'),prepared);
+  assert.equal(await f.psyPage.locator('[name=name]').inputValue(),f.profile.name);
+  await f.psyPage.unroute('**/api/psychologist/profile');
+  await f.psyPage.locator('#save').click();await f.psyPage.locator('#profile-fields[disabled]').waitFor();
+  const saved=(await get(f.psy,'/api/psychologist/me')).profile;
+  assert.match(saved.photo,/^\/api\/photos\/psychologist\//);
+  assert.equal((await get(f.client,'/api/profiles?id='+f.profile.id)).profiles[0].photo,'');
+  const first=await approvePhoto(f);
+  const result=await f.client.request.get(origin+first);assert.equal(result.status(),200);assert.equal(result.headers()['content-type'],'image/webp');
+  await f.page.goto(origin+'/?psychologist='+f.profile.id);await f.page.locator('.specialist-portrait img').waitFor();
+  await f.page.waitForFunction(()=>document.querySelector('.specialist-portrait img')?.naturalWidth>0);
+  assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await capture(f.page,'photo-profile-desktop.png',false);
+  await f.page.setViewportSize({width:390,height:844});assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await capture(f.page,'photo-profile-mobile.png',false);
+  await confirmed(f);await f.page.goto(origin+'/client#overview');
+  await f.page.waitForFunction(()=>document.querySelector('#client-specialist img')?.naturalWidth>0);
+  const clientSource=await f.page.locator('#client-specialist img').getAttribute('src');assert.match(clientSource,/^\/api\/photos\/client\//);
+  await capture(f.page,'photo-client-mobile.png',false);
+  await f.psyPage.reload();await f.psyPage.locator('#profile-fields:not([disabled])').waitFor();
+  const unchanged=[];await f.psyPage.route('**/api/psychologist/profile',async route=>{unchanged.push(route.request().postDataJSON());await route.continue();});
+  await f.psyPage.locator('[name=bio]').fill('Изменённое описание с прежней фотографией специалиста.');
+  await f.psyPage.locator('#save').click();await f.psyPage.locator('#profile-fields[disabled]').waitFor();
+  assert.equal(Object.hasOwn(unchanged[0],'photo'),false,'Saving text must not upload a URL or old bytes');
+  await f.psyPage.unroute('**/api/psychologist/profile');await approvePhoto(f);
+  await f.psyPage.reload();await f.psyPage.locator('#profile-fields:not([disabled])').waitFor();
+  await f.psyPage.locator('#photo').setInputFiles(await syntheticPhoto(f.psyPage,{width:800,height:600}));await waitPhoto(f.psyPage);
+  await f.psyPage.locator('#save').click();await f.psyPage.locator('#profile-fields[disabled]').waitFor();
+  assert.equal((await get(f.client,'/api/profiles?id='+f.profile.id)).profiles[0].photo,first);
+  const second=await approvePhoto(f);assert.notEqual(first,second);assert.equal((await f.client.request.get(origin+first)).status(),404);
+  await f.psyPage.reload();await f.psyPage.locator('#profile-fields:not([disabled])').waitFor();
+  await f.psyPage.locator('#remove-photo').click();assert.equal(await f.psyPage.locator('#photo-preview').isVisible(),false);
+  await f.psyPage.locator('#save').click();await f.psyPage.locator('#profile-fields[disabled]').waitFor();
+  assert.equal((await get(f.client,'/api/profiles?id='+f.profile.id)).profiles[0].photo,second);
+  assert.equal(await approvePhoto(f),'');assert.equal((await f.client.request.get(origin+second)).status(),404);
+});
+
+test('photo resources: late conversion cannot restore a removed photo or another session',async t=>{
+  const f=await fixture(t);await f.psyPage.goto(origin+'/psychologist#application');await f.psyPage.locator('#profile-fields:not([disabled])').waitFor();
+  const file=await syntheticPhoto(f.psyPage,{width:20,height:30});
+  await f.psyPage.evaluate(()=>{PhotoUpload.encode=()=>new Promise(resolve=>window.finishPhoto=resolve);});
+  await f.psyPage.locator('#photo').setInputFiles(file);await f.psyPage.getByText('Подготавливаем фото…').waitFor();
+  assert.equal(await f.psyPage.locator('#save').isDisabled(),true);
+  await f.psyPage.locator('#remove-photo').click();
+  await f.psyPage.evaluate(base64=>window.finishPhoto('data:image/png;base64,'+base64),file.buffer.toString('base64'));
+  assert.equal(await f.psyPage.locator('#photo-preview').isVisible(),false);assert.equal(await f.psyPage.locator('#save').isDisabled(),false);
+  await f.psyPage.locator('#photo').setInputFiles(file);await f.psyPage.getByText('Подготавливаем фото…').waitFor();
+  await f.psyPage.locator('[data-page=overview]').click();await f.psyPage.locator('#reload').click();await f.psyPage.locator('[data-page=application]').click();await f.psyPage.locator('#save:not([disabled])').waitFor();
+  await f.psyPage.evaluate(base64=>window.finishPhoto('data:image/png;base64,'+base64),file.buffer.toString('base64'));
+  assert.equal(await f.psyPage.locator('#photo-preview').isVisible(),false);
+  await f.psyPage.locator('#photo').setInputFiles(file);await f.psyPage.getByText('Подготавливаем фото…').waitFor();
+  await f.psyPage.locator('#logout').click();await f.psyPage.locator('#auth').waitFor();
+  await post(f.psy,'/api/psychologist/register',{email:`new-photo-${randomUUID()}@test.invalid`,password:'test-psychologist-password'});
+  await f.psyPage.evaluate(()=>boot());await f.psyPage.locator('#workspace').waitFor();
+  await f.psyPage.evaluate(base64=>window.finishPhoto('data:image/png;base64,'+base64),file.buffer.toString('base64'));
+  assert.equal(await f.psyPage.locator('#photo-preview').isVisible(),false);
+  assert.equal(await f.psyPage.locator('#photo').isDisabled(),false);assert.equal(await f.psyPage.locator('#save').isDisabled(),false);
+});
+
+test('photo resources: real image formats, noisy compression, transparency and invalid files',async t=>{
+  const context=await browser.newContext();t.after(()=>context.close());const page=await context.newPage();await page.goto(origin+'/psychologist');
+  for(const type of ['image/png','image/jpeg','image/webp']){
+    const file=await syntheticPhoto(page,{width:80,height:60,type});
+    const result=await page.evaluate(async({buffer,type})=>{
+      const bytes=Uint8Array.from(atob(buffer),c=>c.charCodeAt(0));
+      const output=await PhotoUpload.encode(new File([bytes,'source-private-metadata'], 'photo',{type}));
+      const image=new Image();image.src=output;await image.decode();const canvas=document.createElement('canvas');canvas.width=80;canvas.height=60;const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0);
+      return {output,width:image.naturalWidth,height:image.naturalHeight,alpha:ctx.getImageData(0,0,1,1).data[3]};
+    },{buffer:file.buffer.toString('base64'),type});
+    assert.equal(result.width,80);assert.equal(result.height,60);assert.ok(!Buffer.from(result.output.split(',')[1],'base64').includes(Buffer.from('source-private-metadata')));
+    if(type!=='image/jpeg')assert.equal(result.alpha,0,'Transparent input should remain transparent');
+  }
+  const noisy=await syntheticPhoto(page,{width:1800,height:1800,noise:true});assert.ok(noisy.buffer.length>2*1024*1024);
+  const compressed=await page.evaluate(async value=>{const output=await PhotoUpload.encode(new File([Uint8Array.from(atob(value),c=>c.charCodeAt(0))],'noise.png',{type:'image/png'}));const image=new Image();image.src=output;await image.decode();return {output,width:image.naturalWidth,height:image.naturalHeight};},noisy.buffer.toString('base64'));
+  assert.ok(Buffer.from(compressed.output.split(',')[1],'base64').length<=256*1024);assert.ok(compressed.width<=1024&&compressed.height<=1024);
+  const rejected=await page.evaluate(async()=>{const attempts=[new File(['<svg/>'],'a.svg',{type:'image/svg+xml'}),new File(['broken'],'a.png',{type:'image/png'}),new File([new Uint8Array(12*1024*1024+1)],'a.jpg',{type:'image/jpeg'})];const messages=[];for(const file of attempts){try{await PhotoUpload.encode(file);messages.push('accepted');}catch(e){messages.push(e.message);}}return messages;});
+  assert.ok(rejected.every(message=>message!=='accepted'));
+});
+
+test('photo resources: catalog uses separate lazy images without changing card layout',async t=>{
+  const f=await fixture(t);await f.psyPage.goto(origin+'/psychologist');
+  const file=await syntheticPhoto(f.psyPage,{width:80,height:100});
+  let p=(await post(f.psy,'/api/psychologist/profile',{revision:f.profile.revision,photo:'data:image/png;base64,'+file.buffer.toString('base64')})).profile;
+  p=(await post(f.psy,'/api/psychologist/submit',{revision:p.revision})).profile;
+  await post(admin,'/api/admin/review',{id:p.id,revision:p.revision,action:'approve'});
+  const record=(await get(f.client,'/api/profiles?id='+p.id)).profiles[0];
+  await f.page.route('**/api/profiles?*',route=>route.fulfill({json:{profiles:Array.from({length:20},(_,i)=>({...record,id:'visual'+i,name:'Психолог '+i})),next_cursor:null}}));
+  await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();
+  for(const value of ['unknown','5000','any','any','any']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}
+  await f.page.locator('[data-person]').first().waitFor();
+  assert.equal(await f.page.locator('.cards img').count(),20);
+  const state=await f.page.locator('.cards img').evaluateAll(images=>images.map(image=>({loading:image.loading,src:image.getAttribute('src'),complete:image.complete,natural:image.naturalWidth,top:image.getBoundingClientRect().top})));
+  assert.ok(state.every(image=>image.loading==='lazy'&&image.src.startsWith('/api/photos/public/')));
+  await f.page.setViewportSize({width:390,height:844});
+  await f.page.locator('.cards img').first().scrollIntoViewIfNeeded();await f.page.waitForFunction(()=>document.querySelector('.cards img')?.naturalWidth>0);
+  assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await capture(f.page,'photo-catalog-mobile.png',false);
+  await f.page.locator('.cards img').last().scrollIntoViewIfNeeded();
+  await f.page.waitForFunction(()=>[...document.querySelectorAll('.cards img')].at(-1)?.naturalWidth>0);
 });

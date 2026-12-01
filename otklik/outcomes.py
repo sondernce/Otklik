@@ -17,9 +17,13 @@ def install(db):
         request_key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(appointment_id,role,request_key))""")
 
 
+def empty_summary():
+    return {'state':'unreported','revision':0,'client_report':None,'psychologist_report':None,'final_value':None,'decided_by':None}
+
+
 def summary(db,ident):
     row=db.execute('SELECT * FROM appointment_outcomes WHERE appointment_id=?',(ident,)).fetchone()
-    return dict(row) if row else {'state':'unreported','revision':0,'client_report':None,'psychologist_report':None,'final_value':None,'decided_by':None}
+    return dict(row) if row else empty_summary()
 
 
 def eligible(item):

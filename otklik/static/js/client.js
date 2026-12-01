@@ -5,9 +5,11 @@ const accountManagement=AccountManagement.mount(find('client-account-management'
 const emailAccess=EmailAccessUI.mount(find('client-email-access'),'client');
 const support = CommunicationUI.mountSupport(find('client-support'),'client');
 const chat=CommunicationUI.mountChat(find('client-appointments'),find('client-chat'),'client');
+const appointmentFeed=AppointmentFeed.mount(find('client-appointments'),'client',currentSession);
 const notices=CommunicationUI.mountNotifications(find('client-notifications'),'client',async (item,isCurrent)=>{
   if(item.target_kind==='support'){showView('support');await support.open(item.target_id);return;}
   await refresh(isCurrent);if(!isCurrent())return;showView('meetings');
+  await appointmentFeed.open(item.target_id,isCurrent);if(!isCurrent())return;
   if(item.kind==='appointment_message'){chat.open(item.target_id,'Переписка по встрече');find('client-chat').scrollIntoView({block:'nearest'});}
   else {const card=find('client-appointments').querySelector(`[data-appointment="${CSS.escape(item.target_id)}"]`);if(!card)throw Error('Встреча не найдена. Обновите кабинет.');card.tabIndex=-1;card.focus();card.scrollIntoView({block:'nearest'});}
 });
@@ -16,6 +18,7 @@ let mode = 'register', user = null, draft = null, sessionEpoch=0, appointmentLoa
 function currentSession(){const epoch=sessionEpoch;return()=>epoch===sessionEpoch&&user!==null;}
 function clearWorkspace(){
   user=null;accountManagement.stop();emailAccess.stop();CommunicationUI.reset('client');
+  appointmentFeed.stop();calendarLoad++;calendarBusy=false;calendarError='';
   find('client-appointments').replaceChildren();find('client-settings').reset();find('client-settings').querySelector('button').disabled=false;
   find('client-settings-message').textContent='';find('client-greeting').textContent='Мои встречи';
   find('client-next').replaceChildren();find('client-specialist').replaceChildren();find('client-specialist').hidden=true;
@@ -42,17 +45,15 @@ async function refresh(isCurrent=()=>true) {
   const session=currentSession(),load=++appointmentLoad;
   if(!session())return;
   let data;
-  try{data=await ui.api('/api/client/appointments');}catch(error){if(session()&&isCurrent()&&load===appointmentLoad)throw error;return;}
+  try{[data]=await Promise.all([ui.api('/api/client/appointments?view=next'),appointmentFeed.refresh(isCurrent)]);}catch(error){if(session()&&isCurrent()&&load===appointmentLoad)throw error;return;}
   if(!session()||!isCurrent()||load!==appointmentLoad)return;
-  find('client-appointments').innerHTML = ui.cards(data.appointments, 'client');
-  calendarBookings = data.appointments.filter(item => ['pending', 'confirmed'].includes(item.status));
-  const upcoming = calendarBookings.filter(item => Date.parse(item.start_at) > Date.now()).sort((a,b) => Date.parse(a.start_at) - Date.parse(b.start_at))[0];
+  const upcoming = data.appointments[0];
   ClientHome.render(upcoming,user);
   if (!calendarMonth) {
     selectedDay = moscowDate(upcoming ? new Date(upcoming.start_at) : new Date());
     calendarMonth = new Date(selectedDay.slice(0, 7) + '-01T12:00:00Z');
   }
-  refreshCalendars();
+  await loadCalendar(()=>session()&&isCurrent()&&load===appointmentLoad);
 }
 async function boot() {
   const epoch=++sessionEpoch;
@@ -114,6 +115,7 @@ find('book').addEventListener('click', async () => {
     draft = null;
     if(!await boot())return;
     showView('meetings');
+    await appointmentFeed.open(data.appointment.id);
     message(data.appointment.status === 'confirmed' ? 'Встреча подтверждена. Она появилась в вашем кабинете.' : data.appointment.status === 'pending' ? 'Заявка отправлена. Психолог ответит в течение 12 часов, но не позднее начала встречи.' : 'Заявка уже была отправлена. Её текущий статус показан ниже.');
   } catch (error) {if(!isCurrent())return;message(error.message); if (error.status === 401) await boot();} finally {button.disabled = false;}
 });
@@ -179,6 +181,11 @@ function renderDayDetails(suffix) {
   const heading = document.createElement('h3');
   heading.textContent = dayLabel.format(new Date(selectedDay + 'T12:00:00Z'));
   detail.append(heading);
+  if(calendarBusy||calendarError){
+    const status=document.createElement('p');status.className='subtext';status.textContent=calendarBusy?'Загружаем встречи…':calendarError;detail.append(status);
+    if(calendarError){const retry=document.createElement('button');retry.type='button';retry.className='text-button';retry.textContent='Повторить загрузку календаря';retry.addEventListener('click',()=>loadCalendar());detail.append(retry);}
+    return;
+  }
   const meetings = calendarBookings.filter(item => moscowDate(new Date(item.start_at)) === selectedDay);
   if (!meetings.length) {
     const empty = document.createElement('p');
@@ -213,7 +220,7 @@ function renderCalendar(suffix) {
     button.classList.toggle('has-meeting', hasMeeting);
     button.classList.toggle('weekend',[0,6].includes(date.getUTCDay()));
     button.tabIndex=(key===selectedDay||(!selectedDay.startsWith(calendarMonth.toISOString().slice(0,7))&&date.getUTCDate()===1))?0:-1;
-    button.addEventListener('keydown',event=>{const offsets={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7};if(!(event.key in offsets))return;event.preventDefault();const next=new Date(key+'T12:00:00Z');next.setUTCDate(next.getUTCDate()+offsets[event.key]);selectedDay=next.toISOString().slice(0,10);calendarMonth=new Date(selectedDay.slice(0,7)+'-01T12:00:00Z');refreshCalendars();find('client-days'+suffix).querySelector('[data-date="'+selectedDay+'"]').focus();});
+    button.addEventListener('keydown',event=>{const offsets={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7};if(!(event.key in offsets))return;event.preventDefault();const previous=calendarMonth.toISOString().slice(0,7),next=new Date(key+'T12:00:00Z');next.setUTCDate(next.getUTCDate()+offsets[event.key]);selectedDay=next.toISOString().slice(0,10);calendarMonth=new Date(selectedDay.slice(0,7)+'-01T12:00:00Z');if(previous!==selectedDay.slice(0,7))loadCalendar();else refreshCalendars();find('client-days'+suffix).querySelector('[data-date="'+selectedDay+'"]').focus();});
     if (key === today) button.setAttribute('aria-current', 'date');
     button.setAttribute('aria-pressed', String(key === selectedDay));
     button.setAttribute('aria-label', dayLabel.format(date) + (hasMeeting ? ', есть встреча' : ''));
@@ -230,7 +237,19 @@ function renderCalendar(suffix) {
 function moveMonth(offset) {
   calendarMonth.setUTCMonth(calendarMonth.getUTCMonth() + offset);
   selectedDay = calendarMonth.toISOString().slice(0, 10);
-  refreshCalendars();
+  loadCalendar();
+}
+
+async function loadCalendar(extra=()=>true){
+  const current=currentSession();if(!current()||!extra()||!calendarMonth)return;
+  const token=++calendarLoad,key=calendarMonth.toISOString().slice(0,7);
+  const from=new Date(Date.UTC(calendarMonth.getUTCFullYear(),calendarMonth.getUTCMonth(),1)-10800000).toISOString();
+  const to=new Date(Date.UTC(calendarMonth.getUTCFullYear(),calendarMonth.getUTCMonth()+1,1)-10800000).toISOString();
+  const valid=()=>token===calendarLoad&&current()&&extra()&&calendarMonth?.toISOString().slice(0,7)===key;
+  calendarBusy=true;calendarError='';calendarBookings=[];refreshCalendars();
+  try{const data=await ui.api('/api/client/appointments?'+new URLSearchParams({view:'calendar',from,to}));if(!valid())return;calendarBookings=data.appointments;}
+  catch(error){if(valid())calendarError=error.message;}
+  finally{if(valid()){calendarBusy=false;refreshCalendars();}}
 }
 
 function refreshCalendars() {
@@ -248,5 +267,5 @@ ui.bindActions(find('client-appointments'),'client',refresh,message,currentSessi
 
 window.addEventListener('popstate',()=>showView(location.hash.slice(1),false));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1),false));
-find('month-today').addEventListener('click',()=>{selectedDay=moscowDate(new Date());calendarMonth=new Date(selectedDay.slice(0,7)+'-01T12:00:00Z');refreshCalendars();});
-find('client-workspace').addEventListener('click',event=>{const button=event.target.closest('[data-home-appointment]');if(!button)return;const id=button.dataset.homeAppointment;showView('meetings');if(button.hasAttribute('data-home-chat')){chat.open(id,'Переписка по встрече');find('client-chat').scrollIntoView({block:'nearest'});}else{const card=find('client-appointments').querySelector('[data-appointment="'+CSS.escape(id)+'"]');if(card){card.tabIndex=-1;card.focus();card.scrollIntoView({block:'nearest'});}}});
+find('month-today').addEventListener('click',()=>{selectedDay=moscowDate(new Date());calendarMonth=new Date(selectedDay.slice(0,7)+'-01T12:00:00Z');loadCalendar();});
+find('client-workspace').addEventListener('click',async event=>{const button=event.target.closest('[data-home-appointment]');if(!button)return;const id=button.dataset.homeAppointment;const current=currentSession();showView('meetings');try{await appointmentFeed.open(id);if(!current())return;if(button.hasAttribute('data-home-chat')){chat.open(id,'Переписка по встрече');find('client-chat').scrollIntoView({block:'nearest'});}}catch(error){if(current())message(error.message);}});

@@ -7,6 +7,7 @@ from urllib.parse import urlencode, urlsplit
 
 import access
 import mail_queue
+from runtime_config import public_origin
 
 TABLES={'client':'clients','psychologist':'psychologists'}
 VERIFY_SECONDS=24*3600
@@ -31,6 +32,8 @@ def settings(origin):
     transport=os.environ.get('OTKLIK_MAIL_TRANSPORT','local')
     if transport not in ('local','smtp'):raise ValueError('Проверьте режим отправки почты.')
     base=origin if transport=='local' else os.environ.get('OTKLIK_PUBLIC_URL','')
+    local_public = (transport=='local' and os.environ.get('OTKLIK_MODE')=='public'
+                    and base==public_origin(os.environ.get('OTKLIK_PUBLIC_URL','')))
     try:
         parsed=urlsplit(base);port=parsed.port
     except (ValueError,TypeError):
@@ -38,7 +41,7 @@ def settings(origin):
     if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username is not None or parsed.password is not None
             or parsed.query or parsed.fragment or parsed.path not in ('','/') or '\\' in base or (port is not None and not 1<=port<=65535) or any(c.isspace() or ord(c)<32 for c in base)
             or (transport=='smtp' and parsed.scheme!='https')
-            or (transport=='local' and parsed.hostname not in ('127.0.0.1','localhost'))):
+            or (transport=='local' and parsed.hostname not in ('127.0.0.1','localhost') and not local_public)):
         raise ValueError('Укажите допустимый адрес сайта для почтовых ссылок.')
     return transport,base.rstrip('/')
 

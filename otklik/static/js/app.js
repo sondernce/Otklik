@@ -10,17 +10,17 @@ const selected=key=>Array.isArray(state.answers[key])?state.answers[key]:state.a
 function validAnswer(q){const values=selected(q.key);return values.length>0&&values.every(value=>q.options.some(([key])=>key===value));}
 
 let people=[];
-let catalogError=false;
+let catalogError=false,catalogNext=null,catalogBusy=false,catalogRestart=false,flowEpoch=0,flowView="home";
 const safe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const slotClock=value=>{const parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(value));return parts.find(p=>p.type==='hour').value.padStart(2,'0')+':'+parts.find(p=>p.type==='minute').value.padStart(2,'0');};
-async function loadProfiles(){
- catalogError=false;
- try{
-  const data=await HttpAPI.request('/api/profiles');
-  people=data.profiles.length?data.profiles.map(p=>({...p,local:true,name:safe(p.name),bio:safe(p.bio),approach:safe(p.approach),education:safe(p.education||''),display_name:p.name,initials:safe(p.initials),slots:p.slots.filter(s=>new Date(s)>new Date()),times:[...new Set(p.slots.filter(s=>new Date(s)>new Date()).map(s=>slotClock(s)))]})):[];
- }catch{catalogError=true;people=[];}
+async function loadProfiles(params={}){
+ const query=new URLSearchParams(params).toString();
+ const data=await HttpAPI.request('/api/profiles'+(query?'?'+query:''));
+ const profiles=data.profiles.map(p=>({...p,local:true,name:safe(p.name),bio:safe(p.bio),approach:safe(p.approach),education:safe(p.education||''),display_name:p.name,initials:safe(p.initials),slots:p.slots.filter(s=>new Date(s)>new Date()),times:[...new Set(p.slots.filter(s=>new Date(s)>new Date()).map(s=>slotClock(s)))]}));
+ return {...data,profiles:profiles.filter(p=>p.slots.some(value=>withinTime(slotClock(value),params.time||'any')))};
 }
-function avatar(p){return p.photo?`<img class="avatar profile-photo" src="${safe(p.photo)}" alt="Фото специалиста">`:`<div class="avatar" aria-hidden="true">${p.initials}</div>`;}
+
+function avatar(p){return p.photo?`<img class="avatar profile-photo" src="${safe(p.photo)}" loading="lazy" decoding="async" alt="Фото специалиста">`:`<div class="avatar" aria-hidden="true">${p.initials}</div>`;}
 function localDays(p){const groups=new Map();for(const slot of p.slots){const d=new Date(slot);const key=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(d);if(!groups.has(key))groups.set(key,{full:new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',weekday:'long',year:'numeric'}).format(d),short:new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'short'}).format(d),times:[],slots:[]});groups.get(key).times.push(slotClock(d));groups.get(key).slots.push(slot);}return [...groups.values()].filter(d=>d.times.some(timeMatches));}
 function dayTimes(p){return p.local?availableTimes({...p,times:state.days[state.day]?.times||[]}):availableTimes(p);}
 const state={answers:{},person:null,day:0,time:null,days:[]};
@@ -110,7 +110,7 @@ if(repeatId){
   state.person=people.find(person=>person.id===repeatId);
   if(state.person){state.answers={topic:'unknown',budget:'30000',gender:'any',age:'any',time:['any'],preferences:'none'};state.days=[];state.day=0;state.time=null;profile();}
   else{content.innerHTML=flowHeader()+'<div class="empty"><h2>Нет свободного времени для новой записи</h2><p>Специалист сейчас не принимает новые записи или ещё не добавил окна. Уже назначенные встречи остаются в вашем кабинете.</p><a class="primary" href="/client">Мои встречи</a></div>';}
- });
+ }catch{if(token===flowEpoch&&flowView==='repeat')content.innerHTML=flowHeader()+'<div class="empty"><h2>Не удалось загрузить профиль</h2><button type="button" class="text-button" data-action="profile-retry">Повторить загрузку</button></div>';}
 }
 
 // Keep the heading stable and quiet for assistive technology and reduced motion.

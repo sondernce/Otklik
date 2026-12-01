@@ -8,10 +8,12 @@ const emailAccess=EmailAccessUI.mount(document.getElementById('psychologist-emai
 const $=s=>document.querySelector(s),esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const support = CommunicationUI.mountSupport($('#psychologist-support'),'psychologist');
 const chat=CommunicationUI.mountChat($('#psychologist-appointments'),$('#psychologist-chat'),'psychologist');
+const appointmentFeed=AppointmentFeed.mount($('#psychologist-appointments'),'psychologist',currentSession);
 const notices=CommunicationUI.mountNotifications($('#psychologist-notifications'),'psychologist',async (item,isCurrent)=>{
   location.hash=item.target_kind==='support'?'support':'overview';navigateDashboard();
   if(item.target_kind==='support'){await support.open(item.target_id);return;}
   await loadAppointments(isCurrent);if(!isCurrent())return;
+  await appointmentFeed.open(item.target_id,isCurrent);if(!isCurrent())return;
   if(item.kind==='appointment_message'){chat.open(item.target_id,'Переписка по встрече');$('#psychologist-chat').scrollIntoView({block:'nearest'});}
   else {const card=$('#psychologist-appointments').querySelector(`[data-appointment="${CSS.escape(item.target_id)}"]`);if(!card)throw Error('Встреча не найдена. Обновите кабинет.');card.tabIndex=-1;card.focus();card.scrollIntoView({block:'nearest'});}
 });
@@ -22,7 +24,8 @@ let mode='register',profile=null,slots=[],photo='',dirty=false,scheduleDirty=fal
 function currentSession(){const epoch=sessionEpoch;return()=>epoch===sessionEpoch&&profile!==null;}
 function clearWorkspace(){
  accountManagement.stop();emailAccess.stop();CommunicationUI.reset('psychologist');profile=null;activeOwner=null;slots=[];photo='';bookedTimes.clear();appointmentsByTime.clear();dirty=scheduleDirty=busy=false;
- document.querySelectorAll('#save,#submit,#save-schedule,#auto-approve').forEach(button=>button.disabled=false);
+ appointmentFeed.stop();photoLoad++;photoBusy=false;
+ document.querySelectorAll('#save,#submit,#save-schedule,#auto-approve,#photo,#remove-photo').forEach(button=>button.disabled=false);
  $('#psychologist-appointments').replaceChildren();$('#week-calendar').replaceChildren();$('#history').replaceChildren();$('#profile-form').reset();
  $('#photo-preview').hidden=true;$('#photo-preview').removeAttribute('src');$('#remove-photo').hidden=true;
  for(const id of ['account-email','settings-email','review-note','selected-slot-time','approval-message'])$('#'+id).textContent='';
@@ -30,6 +33,7 @@ function clearWorkspace(){
  $('#selected-slot').hidden=true;$('#slot-editor').hidden=true;
 }
 function message(text=''){const m=profile?$('#dashboard-message'):$('#message');$('#message').textContent='';$('#dashboard-message').textContent='';m.textContent=text;m.className=text?(text==='Расписание сохранено.'||text==='Черновик сохранён.'?'success-status':'error-status'):'';}
+function cancelPhoto(){photoLoad++;photoBusy=false;document.querySelectorAll('#save,#submit,#save-schedule,#photo,#remove-photo').forEach(button=>button.disabled=busy);}
 async function api(path,data){const epoch=sessionEpoch;try{const result=await HttpAPI.request('/api/psychologist/'+path,data);if(epoch!==sessionEpoch){const error=Error('');error.stale=true;throw error;}return result;}catch(error){if(epoch!==sessionEpoch)error.stale=true;throw error;}}
 function authMode(value){mode=value;$('#registration-steps').hidden=mode!=='register';$('#register-tab').setAttribute('aria-pressed',mode==='register');$('#login-tab').setAttribute('aria-pressed',mode==='login');$('#auth-submit').textContent=mode==='register'?'Создать кабинет':'Войти';$('#password').autocomplete=mode==='register'?'new-password':'current-password';}
 async function boot(){const epoch=++sessionEpoch;try{const data=await api('me');if(epoch!==sessionEpoch)return false;if(activeOwner&&activeOwner!==data.profile.owner_id)clearWorkspace();activeOwner=data.profile.owner_id;accountManagement.start();emailAccess.start();$('#auth').hidden=true;$('#workspace').hidden=false;$('#account-email').textContent=data.email;$('#settings-email').textContent=data.email;render(data.profile);document.body.classList.add('dashboard-active');navigateDashboard();window.scrollTo({top:0,behavior:'instant'});return epoch===sessionEpoch;}catch(e){if(e.stale||epoch!==sessionEpoch)return false;if(e.status===401){clearWorkspace();$('#auth').hidden=false;$('#workspace').hidden=true;profile=null;document.body.classList.remove('dashboard-active');}else message('Не удалось загрузить кабинет. '+e.message);return false;}}
@@ -54,8 +58,16 @@ $('#logout').addEventListener('click',async()=>{if((dirty||scheduleDirty)&&!conf
 $('#profile-form').addEventListener('input',()=>dirty=true);
 $('#profile-form').addEventListener('submit',e=>{e.preventDefault();if(!validateProfile(profile.status==='approved'))return;perform(async()=>{if(scheduleDirty){message('Сохраните расписание перед изменением анкеты или обновите страницу.');return;}const wasApproved=profile.status==='approved';if(wasApproved&&!confirm('Сохранить изменения и отправить анкету на повторное рассмотрение? В каталоге останется последняя одобренная версия.'))return;await save();if(wasApproved){const result=await api('submit',{revision:profile.revision});render(result.profile);}else message('Черновик сохранён.');});});
 $('#submit').addEventListener('click',()=>{if(!validateProfile(true))return;perform(async()=>{await save();const result=await api('submit',{revision:profile.revision});render(result.profile);});});
-$('#photo').addEventListener('change',async()=>{const file=$('#photo').files[0];if(!file)return;if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>2*1024*1024){message();FormErrors.show({'#photo':'Выберите PNG, JPEG или WebP до 2 МБ.'});$('#photo').value='';return;}try{photo=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file);});dirty=true;renderPhoto();}catch{message('Не удалось прочитать фото.');}});
-$('#remove-photo').addEventListener('click',()=>{photo='';$('#photo').value='';dirty=true;renderPhoto();});
+$('#photo').addEventListener('change',async()=>{
+ const file=$('#photo').files[0];if(!file||!profile)return;
+ const generation=++photoLoad,isCurrent=currentSession();photoBusy=true;dirty=true;
+ document.querySelectorAll('#save,#submit,#save-schedule').forEach(b=>b.disabled=true);
+ FormErrors.clear($('#profile-form'));renderPhoto();message('Подготавливаем фото…');
+ try{const result=await PhotoUpload.encode(file);if(!isCurrent()||generation!==photoLoad)return;photo=result;renderPhoto();message();}
+ catch(error){if(!isCurrent()||generation!==photoLoad)return;message();FormErrors.show({'#photo':error.message});$('#photo').value='';}
+ finally{if(isCurrent()&&generation===photoLoad){photoBusy=false;renderPhoto();document.querySelectorAll('#save,#submit,#save-schedule').forEach(b=>b.disabled=busy);}}
+});
+$('#remove-photo').addEventListener('click',()=>{photoLoad++;photoBusy=false;photo='';$('#photo').value='';dirty=true;document.querySelectorAll('#save,#submit,#save-schedule').forEach(b=>b.disabled=busy);message();renderPhoto();});
 $('#add-slot').addEventListener('click',()=>{const date=$('#slot-date').value,time=$('#slot-time').value;const value=new Date(`${date}T${time}:00+03:00`);if(!date||!time||!Number.isFinite(value.getTime())||value<=new Date()){message();FormErrors.clear($('#schedule-fields'));FormErrors.show({[!date?'#slot-date':'#slot-time']:'Укажите дату и время в будущем.'});return;}if(slots.length>=100||slots.some(s=>Math.abs(new Date(s)-value)<3000000)){message();FormErrors.show({'#slot-time':'Слот пересекается с другим или превышен лимит 100 окон.'});return;}slots.push(value.toISOString());slots.sort();scheduleDirty=true;$('#slot-editor').hidden=true;renderSlots();message();});
 $('#save-schedule').addEventListener('click',()=>perform(async()=>{if(dirty){message('Сначала сохраните изменения анкеты или обновите страницу, чтобы не потерять их.');return;}const result=await api('schedule',{revision:profile.revision,slots});render(result.profile);message('Расписание сохранено.');}));
 let weekOffset=0,selectedSlot=null;
@@ -68,9 +80,8 @@ function renderCalendar(){const days=weekDays(),keys=days.map(d=>d.toISOString()
 document.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>{location.hash=b.dataset.page;}));document.querySelectorAll('[data-jump]').forEach(a=>a.addEventListener('click',()=>{location.hash=a.dataset.jump;}));
 $('#week-prev').addEventListener('click',()=>{weekOffset--;renderCalendar();});$('#week-next').addEventListener('click',()=>{weekOffset++;renderCalendar();});$('#week-today').addEventListener('click',()=>{weekOffset=0;renderCalendar();});
 $('#open-slot-editor').addEventListener('click',()=>{$('#slot-editor').hidden=false;$('#selected-slot').hidden=true;$('#slot-date').focus();});$('#close-slot-editor').addEventListener('click',()=>{$('#slot-editor').hidden=true;});$('#close-selected-slot').addEventListener('click',()=>{$('#selected-slot').hidden=true;});
-$('#week-calendar').addEventListener('click',e=>{const slot=e.target.closest('[data-calendar-slot]');if(slot?.dataset.bookingId){
- const card=[...$('#psychologist-appointments').querySelectorAll('[data-appointment]')].find(item=>item.dataset.appointment===slot.dataset.bookingId);
- if(card){card.tabIndex=-1;card.focus({preventScroll:true});card.scrollIntoView({block:'center'});}
+$('#week-calendar').addEventListener('click',async e=>{const slot=e.target.closest('[data-calendar-slot]');if(slot?.dataset.bookingId){
+ const current=currentSession();try{await appointmentFeed.open(slot.dataset.bookingId);}catch(error){if(current())message(error.message);}
  return;
  }if(slot){selectedSlot=slots[Number(slot.dataset.calendarSlot)];$('#selected-slot-time').textContent=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'full',timeStyle:'short'}).format(new Date(selectedSlot))+' МСК';$('#remove-selected-slot').disabled=bookedTimes.has(new Date(selectedSlot).toISOString());$('#selected-slot-note').textContent=bookedTimes.has(new Date(selectedSlot).toISOString())?'Есть запись · удаление недоступно':'Свободное окно · 50 минут · МСК';$('#selected-slot').hidden=false;$('#slot-editor').hidden=true;return;}const cell=e.target.closest('[data-cell-date]');if(cell){$('#slot-date').value=cell.dataset.cellDate;$('#slot-time').value=cell.dataset.cellTime;$('#slot-editor').hidden=false;$('#selected-slot').hidden=true;$('#slot-time').focus();}});
 $('#remove-selected-slot').addEventListener('click',()=>{if(bookedTimes.has(new Date(selectedSlot).toISOString()))return;slots=slots.filter(s=>s!==selectedSlot);scheduleDirty=true;$('#selected-slot').hidden=true;selectedSlot=null;renderSlots();});
@@ -80,8 +91,8 @@ boot();
 
 async function loadAppointments(isCurrent=()=>true){
  const session=currentSession(),load=++appointmentLoad;if(!session())return;
- try{const data=await BookingUI.api('/api/psychologist/appointments');if(!session()||!isCurrent()||load!==appointmentLoad)return;appointmentsByTime=new Map(data.appointments.filter(item=>['pending','confirmed'].includes(item.status)).map(item=>[new Date(item.start_at).toISOString(),item]));bookedTimes=new Set(data.appointments.filter(item=>['pending','confirmed'].includes(item.status)).flatMap(item=>[new Date(item.start_at).toISOString(),...(item.change?[new Date(item.change.start_at).toISOString()]:[])]));renderCalendar();$('#psychologist-appointments').innerHTML=BookingUI.cards(data.appointments,'psychologist');}
- catch(error){if(session()&&isCurrent()&&load===appointmentLoad)$('#psychologist-appointments').textContent=error.message;}
+ try{const [data]=await Promise.all([BookingUI.api('/api/psychologist/appointments?view=schedule'),appointmentFeed.refresh(isCurrent)]);if(!session()||!isCurrent()||load!==appointmentLoad)return;appointmentsByTime=new Map(data.appointments.flatMap(item=>[[new Date(item.start_at).toISOString(),item],...(item.change?[[new Date(item.change.start_at).toISOString(),item]]:[])]));bookedTimes=new Set(data.appointments.flatMap(item=>[new Date(item.start_at).toISOString(),...(item.change?[new Date(item.change.start_at).toISOString()]:[])]));renderCalendar();}
+ catch(error){if(session()&&isCurrent()&&load===appointmentLoad)message(error.message);}
 }
 $('#auto-approve').addEventListener('change',async()=>{
  const isCurrent=currentSession();const field=$('#auto-approve');field.disabled=true;$('#approval-message').textContent='';

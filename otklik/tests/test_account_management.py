@@ -21,8 +21,9 @@ class AccountTest(unittest.TestCase):
     for name in ('setUp','tearDown','request','psy','saved','submit','review','slot','public','ready','client','book','appointments'):
         locals()[name]=getattr(test_booking.BookingTest,name)
 
-    def account(self,role='client'):
-        return self.request('admin','GET','/api/admin/accounts?role='+role)[1]['accounts'][0]
+    def account(self,role='client',ident=None):
+        query='?role='+role+('&account_id='+ident if ident else '')
+        return self.request('admin','GET','/api/admin/accounts'+query)[1]['accounts'][0]
 
     def block(self,item,status='blocked',**extra):
         return self.request('admin','POST','/api/admin/accounts/status',{'role':item['role'],'account_id':item['id'],'revision':item['revision'],'status':status}|extra)
@@ -59,7 +60,7 @@ class AccountTest(unittest.TestCase):
 
     def test_block_revokes_sessions_and_links_and_unblock_never_revives_them(self):
         client=self.client();self.client('other');self.change();token,_=self.token()
-        item=next(x for x in self.request('admin','GET','/api/admin/accounts?role=client')[1]['accounts'] if x['id']==client['id']);old=self.cookies['client']
+        item=self.account(ident=client['id']);old=self.cookies['client']
         with server.connection() as db:access.issue(db,'client',client['id'])
         self.assertEqual(self.block(item)[0],200)
         self.assertEqual(self.request('client','GET','/api/client/me')[0],401)
@@ -68,7 +69,7 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(self.request('anonymous','POST','/api/client/account/confirm-email',{'token':token})[0],400)
         self.assertEqual(self.block(item)[0],200)
         with server.connection() as db:self.assertEqual(db.execute('SELECT count(*) FROM client_sessions WHERE client_id=?',(client['id'],)).fetchone()[0],0)
-        item=next(x for x in self.request('admin','GET','/api/admin/accounts?role=client')[1]['accounts'] if x['id']==client['id']);self.assertEqual(self.block(item,'active')[0],200)
+        item=self.account(ident=client['id']);self.assertEqual(self.block(item,'active')[0],200)
         self.cookies['client']=old
         self.assertEqual(self.request('client','GET','/api/client/me')[0],401)
         self.assertEqual(self.request('client','POST','/api/client/login',{'email':client['email'],'password':'client-password'})[0],200)

@@ -119,31 +119,66 @@ def decide(db, owner, ident, action):
     return dict(db.execute('SELECT * FROM appointments WHERE id=?', (ident,)).fetchone())
 
 
-def listings(db, role, ident=None):
+def listings(db, role, ident=None, ids=None):
+    import outcomes
+    import photos
+    if not db.in_transaction:
+        db.execute('BEGIN')
     condition, params = '', ()
     if role == 'client':
         condition, params = 'WHERE a.client_id=?', (ident,)
     elif role == 'psychologist':
         condition, params = "WHERE json_extract(p.data,'$.owner_id')=?", (ident,)
-    rows = db.execute('SELECT a.*,c.name AS client_name FROM appointments a '
-                      'JOIN profiles p ON p.id=a.profile_id JOIN clients c ON c.id=a.client_id '
-                      f'{condition} ORDER BY a.start_at DESC', params).fetchall()
+    if ids is not None:
+        if not ids:return []
+        condition+=(' AND ' if condition else 'WHERE ')+"a.id IN (SELECT value FROM json_each(?))"
+        params=(*params,json.dumps(ids))
+    scope = ('FROM appointments a JOIN profiles p ON p.id=a.profile_id '
+             'JOIN clients c ON c.id=a.client_id ')
+    selected = 'SELECT a.id ' + scope + condition
+    presentation = ',pub.data AS presentation' if role == 'client' else ''
+    join = 'LEFT JOIN profile_publications pub ON pub.profile_id=a.profile_id ' if role == 'client' else ''
+    rows = db.execute('SELECT a.*,c.name AS client_name' + presentation + ' ' + scope + join +
+                      f'{condition} ORDER BY a.start_at DESC,a.id DESC', params).fetchall()
+    if not rows:
+        return []
+    # Keep every related read within the same role/owner scope. No per-meeting SQL
+    # or unbounded IN parameter lists, even for histories larger than SQLite's variable limit.
+    results = {row['appointment_id']:dict(row) for row in db.execute(
+        'SELECT * FROM appointment_outcomes WHERE appointment_id IN ('+selected+')',params)}
+    stamp = now()
+    changes = {row['appointment_id']:dict(row) for row in db.execute(
+        'SELECT c.appointment_id,c.id,c.start_at,c.end_at,c.offered_by,c.expires_at FROM appointment_changes c '
+        'JOIN appointments a ON a.id=c.appointment_id WHERE a.cancelled=0 AND a.start_at>? '
+        "AND c.status='pending' AND c.expires_at>? AND c.start_at>? AND c.appointment_id IN ("+selected+')',
+        (stamp,stamp,stamp,*params))}
+    histories = {}
+    for event in db.execute('SELECT appointment_id,action,actor,at,from_start,to_start FROM appointment_events '
+                            'WHERE appointment_id IN ('+selected+') ORDER BY id',params):
+        item = dict(event)
+        histories.setdefault(item.pop('appointment_id'),[]).append(item)
+    links = {} if role == 'admin' else {row['appointment_id']:row['url'] for row in db.execute(
+        'SELECT appointment_id,url FROM appointment_video WHERE appointment_id IN ('+selected+')',params)}
     result = []
+    presentations = {}
     for row in rows:
         item = dict(row)
         if item['status'] == 'pending' and (item['expires_at'] <= now() or item['start_at'] <= now()):
             item['status'] = 'expired'
-        import outcomes
-        item['outcome'] = outcomes.summary(db,item['id'])
-        item['change'] = pending_change(db, item['id'])
-        item['history'] = [dict(event) for event in db.execute('SELECT action,actor,at,from_start,to_start FROM appointment_events WHERE appointment_id=? ORDER BY id', (item['id'],))]
+        item['outcome'] = results.get(item['id']) or outcomes.empty_summary()
+        change = changes.get(item['id'])
+        item['change'] = {key:value for key,value in change.items() if key!='appointment_id'} if change else None
+        item['history'] = histories.get(item['id'],[])
         if role != 'admin' and item['status'] == 'confirmed' and not item['cancelled']:
-            link = db.execute('SELECT url FROM appointment_video WHERE appointment_id=?', (item['id'],)).fetchone()
+            link = links.get(item['id'])
             if link:
-                item['video_url'] = link[0]
+                item['video_url'] = link
         public = public_appointment(item)
         if role == 'client':
-            profile = publication(db, item['profile_id']) or {}
+            if item['profile_id'] not in presentations:
+                profile = json.loads(item['presentation']) if item['presentation'] else {}
+                presentations[item['profile_id']] = profile | {'photo': photos.url(item['profile_id'], profile.get('photo', ''), 'client')}
+            profile = presentations[item['profile_id']]
             public['psychologist_photo'] = profile.get('photo', '')
             public['psychologist_approach'] = profile.get('approach', '')
         result.append(public)

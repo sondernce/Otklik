@@ -1,5 +1,4 @@
-"""Local-only Otklik profile administration. Python standard library, SQLite."""
-import base64
+"""Otklik HTTP backend. Local by default; public mode requires an HTTPS proxy."""
 import hashlib
 import hmac
 import json
@@ -10,6 +9,8 @@ import secrets
 import sqlite3
 import time
 import sys
+import threading
+import signal
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as BaseHTTPServer
 from urllib.parse import urlsplit, parse_qs
@@ -28,6 +29,10 @@ import registration
 import catalog_options
 import accounts
 import outcomes
+import catalog
+import paged_views
+import photos
+from runtime_config import Runtime
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get('OTKLIK_DB', ROOT / '.local' / 'otklik.sqlite3'))
@@ -48,7 +53,7 @@ def password_hash(password, salt):
     return access.password_hash(password,salt)
 
 
-def validate(data):
+def validate(data, previous_photo=None):
     def text(key, minimum, maximum):
         value = data.get(key)
         if not isinstance(value, str) or not minimum <= len(value.strip()) <= maximum:
@@ -99,19 +104,7 @@ def validate(data):
         raise ValueError('Для публикации добавьте хотя бы один будущий слот.')
     p['published'] = data['published']
     photo = data.get('photo', '')
-    if not isinstance(photo, str):
-        raise ValueError('Неверное фото.')
-    if photo:
-        try:
-            prefix, encoded = photo.split(',', 1)
-            raw = base64.b64decode(encoded, validate=True)
-            valid = ((prefix == 'data:image/png;base64' and raw.startswith(b'\x89PNG\r\n\x1a\n')) or
-                     (prefix == 'data:image/jpeg;base64' and raw.startswith(b'\xff\xd8\xff')) or
-                     (prefix == 'data:image/webp;base64' and raw.startswith(b'RIFF') and raw[8:12] == b'WEBP'))
-            if not valid or len(raw) > 2 * 1024 * 1024:
-                raise ValueError()
-        except (ValueError, TypeError):
-            raise ValueError('Нужно фото PNG, JPEG или WebP до 2 МБ.')
+    photos.validate(photo, previous_photo)
     p['photo'] = photo
     p['id'] = data.get('id') or secrets.token_hex(12)
     if not isinstance(p['id'], str) or len(p['id']) > 50 or not p['id'].isalnum():
@@ -170,11 +163,76 @@ def owned_profile(db, owner):
 
 
 class ThreadingHTTPServer(BaseHTTPServer):
+    request_queue_size = 64
+    daemon_threads = False
+
+    def __init__(self, address, handler, runtime=None):
+        self.runtime = runtime or Runtime()
+        self.workers = threading.BoundedSemaphore(self.runtime.max_connections)
+        super().__init__(address, handler)
+
+    def get_request(self):
+        request, address = super().get_request()
+        request.settimeout(self.runtime.request_timeout)
+        return request, address
+
+    def process_request(self, request, client_address):
+        if not self.workers.acquire(blocking=False):
+            try:
+                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n')
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.workers.release()
+
     def handle_error(self, request, client_address):
         diagnostics.record('server_thread_error',sys.exc_info()[1])
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = 'Otklik'
+    sys_version = ''
+
+    @property
+    def runtime(self):
+        return self.server.runtime
+
+    def request_boundary(self, write=False):
+        self.request_id = secrets.token_hex(16)
+        if not self.trusted_host():
+            self.send(403, {'error': 'Недопустимый адрес сайта.'})
+            return False
+        try:
+            self.remote_ip = self.runtime.client_ip(self.headers, self.client_address[0])
+        except ValueError:
+            self.send(403, {'error': 'Недопустимое подключение через прокси.'})
+            return False
+        # Absolute request targets can disagree with Host. Only origin-form is supported.
+        if not self.path.startswith('/') or self.path.startswith('//') or '\\' in self.path:
+            self.send(400, {'error': 'Неверный адрес запроса.'})
+            return False
+        if self.headers.get_all('Transfer-Encoding') is not None:
+            self.send(400, {'error': 'Неподдерживаемый способ передачи запроса.'})
+            return False
+        if write:
+            origins = self.headers.get_all('Origin', [])
+            if (len(origins) != 1 or origins[0] not in self.runtime.origins(self.server.server_port)
+                    or self.headers.get_all('Sec-Fetch-Site', []) not in ([], ['same-origin'], ['same-site'], ['none'])):
+                self.send(403, {'error': 'Запрос разрешён только с адреса приложения.'})
+                return False
+        return True
 
     def log_message(self, *_):
         pass
@@ -194,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'same-origin')
         self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if cookie:
-            self.send_header('Set-Cookie', cookie)
+            self.send_header('Set-Cookie', cookie + ('; Secure' if self.runtime.public else ''))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -222,11 +280,12 @@ class Handler(BaseHTTPRequestHandler):
             return dict(row) if row and access.active(db,'client',row['id']) else None
 
     def do_GET(self):
-        self.request_id=secrets.token_hex(16)
-        if not self.trusted_host():
-            return self.send(403, {'error': 'Недопустимый адрес сайта.'})
+        if not self.request_boundary():
+            return
         try:
             return self.get_request()
+        except paged_views.Missing as e:
+            return self.send(404, {'error': str(e)})
         except communications.RateLimit as e:
             return self.send(429, {'error': str(e)})
         except booking.Conflict as e:
@@ -235,6 +294,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.failed_request(error,503)
         except (ValueError, TypeError) as e:
             return self.send(400, {'error': str(e) or 'Проверьте запрос.'})
+        except TimeoutError:
+            return self.send(408, {'error': 'Время ожидания запроса истекло.'})
         except (sqlite3.Error, OSError) as error:
             return self.failed_request(error,503)
         except Exception as error:
@@ -242,10 +303,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_request(self):
         path = urlsplit(self.path).path
-        if path == '/static/js/catalog-options.js':
-            return self.send(200,('window.CatalogOptions='+json.dumps(catalog_options.public(),ensure_ascii=False)+';').encode(),content_type='text/javascript; charset=utf-8')
-        if path in ('/api/client/registration/status','/api/psychologist/registration/status'):
-            return self.registration_request(path)
+        if path.startswith('/api/photos/'):
+            match = photos.ROUTE.fullmatch(path)
+            if not match or urlsplit(self.path).query:
+                return self.send(404, {'error': 'Фото недоступно.'})
+            view, ident, digest = match.groups()
+            with connection() as db:
+                db.execute('BEGIN')
+                actor = access.identify(db, view, access.token(self.headers.get('Cookie', ''), view)) if view != 'public' else None
+                result = photos.read(db, view, ident, digest, actor)
+            if result is None:
+                return self.send(404, {'error': 'Фото недоступно.'})
+            return self.send(200, result[0], content_type=result[1])
         if path == '/api/admin/accounts':
             if not self.authorized():return self.send(401,{'error':'Войдите в кабинет администратора.'})
             with connection() as db:result=accounts.listing(db,{k:v[0] for k,v in parse_qs(urlsplit(self.path).query).items()})
@@ -263,15 +332,15 @@ class Handler(BaseHTTPRequestHandler):
                 with connection() as db:client['email_verified']=email_access.verified(db,'client',client['id'],client['email'])
                 return self.send(200, {'client': client})
             with connection() as db:
-                items = booking.listings(db, 'client', client['id'])
-            return self.send(200, {'appointments': items})
+                result = paged_views.listing(db, 'client', client['id'], self.query_params())
+            return self.send(200, result)
         if path in {'/api/psychologist/appointments', '/api/admin/appointments'}:
             owner = self.psychologist() if path.startswith('/api/psychologist') else None
             if not owner and not (path.startswith('/api/admin') and self.authorized()):
                 return self.send(401, {'error': 'Войдите в соответствующий кабинет.'})
             with connection() as db:
-                items = booking.listings(db, 'psychologist' if owner else 'admin', owner)
-            return self.send(200, {'appointments': items})
+                result = paged_views.listing(db, 'psychologist' if owner else 'admin', owner, self.query_params())
+            return self.send(200, result)
         if path == '/api/psychologist/me':
             owner = self.psychologist()
             if not owner:
@@ -280,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                 user = db.execute('SELECT email FROM psychologists WHERE id=?', (owner,)).fetchone()
                 p = owned_profile(db, owner)
             with connection() as db:confirmed=email_access.verified(db,'psychologist',owner,user[0])
-            return self.send(200, {'email': user[0], 'profile': p,'email_verified':confirmed})
+            return self.send(200, {'email': user[0], 'profile': photos.present(p, 'psychologist'),'email_verified':confirmed})
         if path in {'/api/admin/overview','/api/admin/events'}:
             if not self.authorized():
                 return self.send(401, {'error':'Войдите в кабинет администратора.'})
@@ -294,35 +363,50 @@ class Handler(BaseHTTPRequestHandler):
                 response=admin_monitor.overview(db,params,DB,log_dir) if path.endswith('/overview') else admin_monitor.journal(db,params,log_dir)
             return self.send(200,response)
         if path == '/api/status':
-            return self.send(200, {'setup': not has_admin(), 'authenticated': bool(self.authorized())})
+            return self.send(200, {'setup': not self.runtime.public and not has_admin(), 'authenticated': bool(self.authorized())})
         if path in {'/api/profiles', '/api/admin/profiles'}:
             private = path.startswith('/api/admin')
             if private and not self.authorized():
                 return self.send(401, {'error': 'Войдите в кабинет.'})
             with connection() as db:
-                records = [decorate(json.loads(row[0]), db) for row in db.execute('SELECT data FROM profiles ORDER BY rowid DESC')]
-                if not private:
-                    records = [dict(booking.publication(db, p['id']), slots=future_slots(p, db), auto_approve=p['auto_approve']) for p in records if p['published']]
-            return self.send(200, {'profiles': records})
+                if private:
+                    result = {'profiles':[photos.present(decorate(json.loads(row[0]), db), 'admin') for row in db.execute('SELECT data FROM profiles ORDER BY rowid DESC')]}
+                else:
+                    result = catalog.listing(db,self.query_params())
+            return self.send(200, result)
         file = web_assets.resolve(path)
         if file is None:
             return self.send(404, {'error': 'Страница не найдена.'})
         return self.send(200, file.read_bytes(), content_type=web_assets.content_type(file))
 
+    def query_params(self):
+        query=parse_qs(urlsplit(self.path).query,keep_blank_values=True,max_num_fields=20)
+        if any(len(values)!=1 for values in query.values()):
+            raise ValueError('Параметр должен быть указан один раз.')
+        return {key:values[0] for key,values in query.items()}
+
     def do_POST(self):
-        self.request_id=secrets.token_hex(16)
-        if not self.trusted_host():
-            return self.send(403, {'error': 'Недопустимый адрес сайта.'})
-        origin = self.headers.get('Origin')
-        if origin not in {f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}'} or self.headers.get('Sec-Fetch-Site') == 'cross-site':
-            return self.send(403, {'error': 'Запрос разрешён только из локального приложения.'})
-        if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+        if not self.request_boundary(write=True):
+            return
+        if urlsplit(self.path).path == '/api/setup' and self.runtime.public:
+            return self.send(403, {'error': 'Первоначальная настройка доступна только при локальном запуске.'})
+        types = self.headers.get_all('Content-Type', [])
+        if len(types) != 1 or types[0].split(';')[0] != 'application/json':
             return self.send(415, {'error': 'Ожидается JSON.'})
         try:
-            length = int(self.headers.get('Content-Length', '0'))
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 10:
+                return self.send(400, {'error': 'Неверная длина запроса.'})
+            length = int(lengths[0])
             if not 0 < length <= 3000000:
                 return self.send(413, {'error': 'Слишком большой запрос.'})
-            data = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return self.send(400, {'error': 'Запрос получен не полностью.'})
+            try:
+                data = json.loads(raw)
+            except (ValueError, UnicodeError):
+                return self.send(400, {'error': 'Неверный JSON.'})
             if not isinstance(data, dict):
                 raise ValueError('Неверный запрос.')
             path = urlsplit(self.path).path
@@ -420,6 +504,8 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send(409, {'error': 'Анкета на рассмотрении. Дождитесь решения администратора.'})
                         fields = {'name', 'gender', 'price', 'experience', 'age', 'style', 'approach', 'bio', 'education', 'topics', 'photo', 'contact', 'education'}
                         supplied = {k: v for k, v in data.items() if k in fields}
+                        # A URL is a read projection, never a persisted photograph.
+                        # Omit photo to keep it; send an empty string to remove it.
                         proposed = p | supplied
                         # Drafts can be incomplete; validate a completed substitute for shape and limits.
                         check = proposed | {'published': False, 'slots': [], 'name': proposed.get('name') or 'Черновик', 'bio': proposed.get('bio') or 'Незаполненное описание профиля', 'approach': proposed.get('approach') or 'Не заполнено', 'education': proposed.get('education') or 'Не заполнено', 'topics': proposed.get('topics') or ['anxiety']}
@@ -428,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
                             if not isinstance(original, str):
                                 raise ValueError('Проверьте текстовые поля анкеты.')
                             check[field] = (original + 'x' * max(0, minimum - len(original))) if original.strip() else check[field]
-                        validate(check)
+                        validate(check, p.get('photo', ''))
                         contact = proposed.get('contact', '')
                         if not isinstance(contact, str) or len(contact) > 200:
                             raise ValueError('Контакт — до 200 символов.')
@@ -439,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif path.endswith('/submit'):
                         if p['status'] not in {'draft', 'rejected'}:
                             return self.send(409, {'error': 'Эту анкету сейчас нельзя отправить.'})
-                        validate(p | {'published': False, 'slots': []})
+                        validate(p | {'published': False, 'slots': []}, p.get('photo', ''))
                         p['initials'] = p['name'][0].upper()
                         p['status'] = 'pending'
                         p['review_note'] = ''
@@ -447,10 +533,11 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         if not p['has_publication']:
                             return self.send(403, {'error': 'Расписание доступно после одобрения анкеты.'})
-                        p['slots'] = validate((booking.publication(db, p['id']) or p) | {'slots': data.get('slots'), 'published': False})['slots']
+                        publication = booking.publication(db, p['id']) or p
+                        p['slots'] = validate(publication | {'slots': data.get('slots'), 'published': False}, publication.get('photo', ''))['slots']
                         event(p, 'Расписание обновлено', 'Психолог')
                     save_record(db, p)
-                return self.send(200, {'profile': decorate(p)})
+                return self.send(200, {'profile': photos.present(decorate(p), 'psychologist')})
             if not self.authorized():
                 return self.send(401, {'error': 'Войдите в кабинет.'})
             if path == '/api/logout':
@@ -475,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
                                 return self.send(409, {'error': 'Решение можно принять только по заявке на рассмотрении.'})
                             if action == 'reject' and not note.strip():
                                 raise ValueError('Укажите причину отказа — её увидит психолог.')
-                            validate(p | {'slots': [], 'published': False})
+                            validate(p | {'slots': [], 'published': False}, p.get('photo', ''))
                             p['initials'] = p['name'][0].upper()
                             p['status'] = 'approved' if action == 'approve' else 'rejected'
                             p['review_note'] = note.strip()
@@ -496,18 +583,20 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         if p['deleted']:
                             return self.send(409, {'error': 'Сначала восстановите профиль из архива.'})
-                        clean = validate(p | {k: data[k] for k in ['name','bio','approach','education','gender','style','price','experience','age','topics','photo'] if k in data} | {'slots': [], 'published': False})
-                        p.update({k: clean[k] for k in ['name','bio','approach','education','gender','style','price','experience','age','topics','photo','initials']})
+                        clean = validate(p | {k: data[k] for k in ['name','bio','approach','education','gender','style','price','experience','topics','photo'] if k in data} | {'slots': [], 'published': False}, p.get('photo', ''))
+                        p.update({k: clean[k] for k in ['name','bio','approach','education','gender','style','price','experience','topics','photo','initials']})
                         event(p, 'Профиль отредактирован', 'Администратор')
                         if p['status'] == 'approved':
                             booking.publish(db, p)
                     save_record(db, p)
-                return self.send(200, {'profile': decorate(p)})
+                return self.send(200, {'profile': photos.present(decorate(p), 'admin')})
             return self.send(404, {'error': 'Маршрут не найден.'})
         except (communications.RateLimit, access.Limited) as e:
             return self.send(429, {'error': str(e)})
         except booking.Conflict as e:
             return self.send(409, {'error': str(e)})
+        except TimeoutError:
+            return self.send(408, {'error': 'Время ожидания запроса истекло.'})
         except (sqlite3.Error, OSError, database.UnsupportedSchema) as error:
             return self.failed_request(error,503)
         except (ValueError, TypeError) as e:
@@ -535,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
         text='Сервис временно недоступен. Попробуйте ещё раз через несколько секунд.' if status==503 else 'Не удалось обработать запрос. Попробуйте ещё раз.'
         try:
             return self.send(status,{'error':text,'request_id':self.request_id})
-        except (BrokenPipeError,ConnectionResetError):
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):
             pass
 
     def client_request(self, path, data):
@@ -578,7 +667,7 @@ class Handler(BaseHTTPRequestHandler):
         if not actor:return self.send(401,{'error':'Войдите в соответствующий кабинет.'})
         self.check_login_limit('account-sensitive-'+role,actor)
         with connection() as db:
-            result=accounts.erase(db,role,actor,data) if action=='delete' else accounts.request_change(db,role,actor,data,self.client_address[0],self.email_origin())
+            result=accounts.erase(db,role,actor,data) if action=='delete' else accounts.request_change(db,role,actor,data,self.remote_ip,self.email_origin())
         return self.send(200,result,access.cookie(role,clear=True) if action=='delete' else None)
 
     def registration_request(self,path,data=None):
@@ -593,9 +682,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(code,result,cookie)
 
     def email_origin(self):
-        # Only the exact local origins already accepted by do_POST are reusable.
+        if self.runtime.public:
+            return self.runtime.origin
         origin=self.headers.get('Origin')
-        return origin if origin in {f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}'} else f'http://127.0.0.1:{PORT}'
+        port=self.server.server_port
+        return origin if origin in self.runtime.origins(port) else f'http://127.0.0.1:{port}'
 
     def email_request(self,path,data,write=True):
         role=path.split('/')[2]
@@ -603,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         origin=self.email_origin()
         with connection() as db:
             if endpoint=='password/request-reset' and write:
-                result=email_access.request_reset(db,role,data.get('email'),self.client_address[0],origin)
+                result=email_access.request_reset(db,role,data.get('email'),self.remote_ip,origin)
             elif endpoint in ('email/confirm','password/reset') and write:
                 # Bearer secrets are accepted only in POST JSON, never query parameters.
                 self.check_email_token_limit(role,data.get('token'))
@@ -612,7 +703,7 @@ class Handler(BaseHTTPRequestHandler):
                 actor=access.identify(db,role,access.token(self.headers.get('Cookie',''),role))
                 if not actor:return self.send(401,{'error':'Войдите в соответствующий кабинет.'})
                 if endpoint=='email/request-verification' and write:
-                    result=email_access.request_verification(db,role,actor,self.client_address[0],origin)
+                    result=email_access.request_verification(db,role,actor,self.remote_ip,origin)
                 elif endpoint=='email/status' and not write:
                     item=email_access.account(db,role,actor)
                     result={'email_verified':email_access.verified(db,role,actor,item['email']),'transport':email_access.settings(origin)[0]}
@@ -621,14 +712,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def check_email_token_limit(self,role,token):
         with connection() as db:
-            access.throttle(db,'email-token-'+role,self.client_address[0],access.digest(token) if isinstance(token,str) and len(token)<=200 else 'invalid',registration=False)
+            access.throttle(db,'email-token-'+role,self.remote_ip,access.digest(token) if isinstance(token,str) and len(token)<=200 else 'invalid',registration=False)
 
     def trusted_host(self):
-        return self.headers.get_all('Host') in ([f'127.0.0.1:{PORT}'], [f'localhost:{PORT}'])
+        values = self.headers.get_all('Host', [])
+        return len(values) == 1 and values[0] in self.runtime.hosts(self.server.server_port)
 
     def check_login_limit(self, role, identity='', registration=False):
         with connection() as db:
-            access.throttle(db, role, self.client_address[0], identity, registration)
+            access.throttle(db, role, self.remote_ip, identity, registration)
 
     def logout(self, role):
         with connection() as db:
@@ -691,13 +783,20 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(200, response)
 
 
+def stop_signal(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 def main():
     global PORT, DB
-    value=os.environ.get('OTKLIK_PORT','4173').strip()
-    if len(value)>5 or not value.isascii() or not value.isdecimal() or not 1<=int(value)<=65535:
-        print('Ошибка запуска: OTKLIK_PORT должен быть целым числом от 1 до 65535.',file=sys.stderr)
+    try:
+        runtime = Runtime.from_env()
+        if runtime.public:
+            email_access.settings(runtime.origin)
+    except ValueError as error:
+        print('Ошибка запуска: '+str(error),file=sys.stderr)
         return 1
-    PORT=int(value)
+    PORT=runtime.port
     DB=Path(os.environ.get('OTKLIK_DB',ROOT/'.local'/'otklik.sqlite3'))
     directory=Path(os.environ.get('OTKLIK_LOG_DIR',DB.parent/'logs'))
     try:
@@ -710,9 +809,12 @@ def main():
         print('Ошибка запуска: не удалось открыть журнал. Проверьте OTKLIK_LOG_DIR и права доступа.',file=sys.stderr)
         return 1
     http=None
+    previous_term = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            previous_term = signal.signal(signal.SIGTERM, stop_signal)
         try:
-            http=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+            http=ThreadingHTTPServer(('127.0.0.1',PORT),Handler,runtime)
         except OSError as error:
             diagnostics.record('startup_failed',error)
             text=f'Порт {PORT} уже занят. Остановите другой сервер или измените OTKLIK_PORT.' if error.errno==errno.EADDRINUSE else 'Не удалось открыть локальный порт. Проверьте OTKLIK_PORT и права доступа.'
@@ -732,8 +834,13 @@ def main():
             diagnostics.record('startup_failed',error)
             print('Ошибка запуска: не удалось открыть базу. Проверьте путь OTKLIK_DB и права на папку.',file=sys.stderr)
             return 1
+        if runtime.public and not has_admin():
+            diagnostics.record('startup_failed')
+            print('Ошибка запуска: сначала создайте администратора при локальном запуске на той же базе.',file=sys.stderr)
+            return 1
         diagnostics.record('startup_ready')
-        print(f'Отклик: http://127.0.0.1:{PORT}/ | Кабинет: http://127.0.0.1:{PORT}/admin',flush=True)
+        origin = runtime.origin if runtime.public else f'http://127.0.0.1:{PORT}'
+        print(f'Отклик: {origin}/ | Кабинет: {origin}/admin',flush=True)
         http.serve_forever()
     except KeyboardInterrupt:
         diagnostics.record('startup_stopped')
@@ -745,6 +852,8 @@ def main():
         if http is not None:
             http.server_close()
         diagnostics.close()
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
     return 0
 
 
