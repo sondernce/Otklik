@@ -4,39 +4,56 @@ import json
 import booking
 import pagination
 import photos
+import catalog_options
 from publications import PUBLIC_FIELDS
 
-TOPICS={'unknown','anxiety','relationships','self','burnout'}
+TOPICS={'unknown',*catalog_options.TOPICS}
+
+
+def choices(value, allowed, exclusive):
+    if not isinstance(value,str) or len(value)>200:
+        raise ValueError('Проверьте предпочтения подбора.')
+    values=sorted(set(value.split(',')))
+    if not values or any(part not in allowed for part in values) or (exclusive in values and len(values)>1):
+        raise ValueError('Проверьте предпочтения подбора.')
+    return values
 
 
 def listing(db,params):
-    if set(params)-{'limit','cursor','id','topic','budget','gender','time','style'}:
+    if set(params)-{'limit','cursor','id','topic','topics','budget','gender','time','age','style'} or ('topic' in params and 'topics' in params):
         raise ValueError('Неизвестный параметр подбора.')
     if not db.in_transaction:db.execute('BEGIN')
     size=pagination.limit(params)
-    topic=params.get('topic','unknown');gender=params.get('gender','any')
-    time=params.get('time','any');style=params.get('style','any');budget=params.get('budget','30000')
-    if (topic not in TOPICS or gender not in ('any','female','male') or time not in ('any','day','evening')
-            or style not in ('any','gentle','structured') or not isinstance(budget,str) or not budget.isascii()
+    topics=choices(params.get('topics',params.get('topic','unknown')),TOPICS,'unknown')
+    periods=choices(params.get('time','any'),{'any',*catalog_options.TIME_RANGES},'any')
+    gender=params.get('gender','any');age=params.get('age','any');budget=params.get('budget','30000')
+    if (gender not in ('any','female','male') or age not in ('any',*catalog_options.AGE_RANGES)
+            or params.get('style','any') not in ('any','gentle','structured') or not isinstance(budget,str) or not budget.isascii()
             or not budget.isdecimal() or len(budget)>5 or not 1<=int(budget)<=30000):
         raise ValueError('Проверьте предпочтения подбора.')
     ident=params.get('id')
     if ident is not None and (not ident.isascii() or not ident.isalnum() or len(ident)>50 or set(params)!={'id'}):
         raise ValueError('Выберите одного специалиста без параметров страницы.')
-    expected=pagination.scope([size,topic,int(budget),gender,time,style])
+    expected=pagination.scope([size,topics,int(budget),gender,periods,age])
     cursor=pagination.decode(params['cursor'],expected) if 'cursor' in params else None
     high=cursor['high'] if cursor else db.execute('SELECT coalesce(max(rowid),0) FROM profiles').fetchone()[0]
     version=list(db.execute("SELECT coalesce(sum(coalesce(json_extract(data,'$.revision'),0)),0),count(*) FROM profiles WHERE rowid<=?",(high,)).fetchone())
     if cursor and version!=cursor['version']:
         raise booking.Conflict('Анкеты изменились. Обновите подбор перед загрузкой следующей страницы.')
-    bindings={'high':high,'stamp':booking.now(),'topic':topic,'gender':gender,'budget':int(budget),'style':style,'size':size+1}
-    slot_time="strftime('%H:%M',s.start_at,'+3 hours')"
-    time_clause={'any':'1=1','day':slot_time+" BETWEEN '12:00' AND '17:00'",'evening':slot_time+" BETWEEN '18:00' AND '21:00'"}[time]
+    bindings={'high':high,'stamp':booking.now(),'topics':json.dumps([] if 'unknown' in topics else topics),
+              'gender':gender,'budget':int(budget),'size':size+1}
+    slot_time="(cast(strftime('%H',s.start_at,'+3 hours') AS integer)*60+cast(strftime('%M',s.start_at,'+3 hours') AS integer))"
+    time_clause='1=1' if 'any' in periods else '('+' OR '.join(
+        f'({slot_time}>={catalog_options.TIME_RANGES[period][0]} AND {slot_time}<{catalog_options.TIME_RANGES[period][1]})' for period in periods)+')'
+    age_clause='1=1'
+    if age!='any':
+        bindings['min_age'],bindings['max_age']=catalog_options.AGE_RANGES[age]
+        age_clause="json_type(pub.data,'$.age')='integer' AND json_extract(pub.data,'$.age') BETWEEN :min_age AND :max_age"
     active=booking.active_clause('b').replace('?',':stamp')
     eligible="""WITH eligible AS (
         SELECT p.rowid position,p.id,pub.data presentation,
                json_extract(pub.data,'$.price') price,
-               CASE WHEN json_extract(pub.data,'$.style')=:style THEN 1 ELSE 0 END score,
+               0 score,
                coalesce(settings.auto_approve,0) auto_approve
         FROM profiles p JOIN profile_publications pub ON pub.profile_id=p.id
         LEFT JOIN booking_settings settings ON settings.profile_id=p.id
@@ -45,7 +62,9 @@ def listing(db,params):
           AND coalesce(json_extract(p.data,'$.deleted'),0)=0 AND coalesce(state.status,'active')='active'
           AND json_extract(pub.data,'$.price')<=:budget
           AND (:gender='any' OR json_extract(pub.data,'$.gender')=:gender)
-          AND (:topic='unknown' OR EXISTS(SELECT 1 FROM json_each(pub.data,'$.topics') WHERE value=:topic))
+          AND NOT EXISTS(SELECT 1 FROM json_each(:topics) requested WHERE NOT EXISTS(
+              SELECT 1 FROM json_each(pub.data,'$.topics') offered WHERE offered.value=requested.value))
+          AND ("""+age_clause+""")
           AND EXISTS(SELECT 1 FROM slots s WHERE s.profile_id=p.id AND s.active=1 AND s.start_at>:stamp AND """+time_clause+"""
             AND NOT EXISTS(SELECT 1 FROM appointments b WHERE b.profile_id=s.profile_id
                 AND b.start_at<s.end_at AND b.end_at>s.start_at AND """+active+""")

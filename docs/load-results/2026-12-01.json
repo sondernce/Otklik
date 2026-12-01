@@ -1,0 +1,200 @@
+{
+  "checked_at": "2026-12-01T14:02:49.281070+00:00",
+  "python": "3.15.0",
+  "machine": "x86_64",
+  "cpu_count": 18,
+  "dataset": {
+    "clients": 200,
+    "profiles": 100,
+    "past_appointments": 2000,
+    "messages": 5000
+  },
+  "database_bytes": 5980160,
+  "integrity": "ok",
+  "scenarios": [
+    {
+      "scenario": "same_slot",
+      "requests": 12,
+      "workers": 12,
+      "seconds": 0.158,
+      "requests_per_second": 75.9,
+      "status": {
+        "409": 11,
+        "200": 1
+      },
+      "p50_ms": 94.2,
+      "p95_ms": 147.9,
+      "max_ms": 147.9
+    },
+    {
+      "scenario": "booking_retry",
+      "requests": 12,
+      "workers": 12,
+      "seconds": 0.176,
+      "requests_per_second": 68.2,
+      "status": {
+        "200": 12
+      },
+      "p50_ms": 82.9,
+      "p95_ms": 167.2,
+      "max_ms": 167.2
+    },
+    {
+      "scenario": "independent_bookings",
+      "requests": 12,
+      "workers": 12,
+      "seconds": 0.203,
+      "requests_per_second": 59.1,
+      "status": {
+        "200": 12
+      },
+      "p50_ms": 105.2,
+      "p95_ms": 199.9,
+      "max_ms": 199.9
+    },
+    {
+      "scenario": "messages",
+      "requests": 12,
+      "workers": 12,
+      "seconds": 0.182,
+      "requests_per_second": 66.1,
+      "status": {
+        "200": 12
+      },
+      "p50_ms": 106.1,
+      "p95_ms": 174.4,
+      "max_ms": 174.4
+    },
+    {
+      "scenario": "message_retry",
+      "requests": 12,
+      "workers": 12,
+      "seconds": 0.123,
+      "requests_per_second": 97.9,
+      "status": {
+        "200": 12
+      },
+      "p50_ms": 81.1,
+      "p95_ms": 118.5,
+      "max_ms": 118.5
+    },
+    {
+      "scenario": "catalog",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.141,
+      "requests_per_second": 141.4,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 77.0,
+      "p95_ms": 112.3,
+      "max_ms": 113.3
+    },
+    {
+      "scenario": "client_history",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.201,
+      "requests_per_second": 99.5,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 109.3,
+      "p95_ms": 147.8,
+      "max_ms": 148.2
+    },
+    {
+      "scenario": "admin_history",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.186,
+      "requests_per_second": 107.7,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 98.6,
+      "p95_ms": 133.2,
+      "max_ms": 134.5
+    },
+    {
+      "scenario": "message_page",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.152,
+      "requests_per_second": 131.3,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 92.5,
+      "p95_ms": 117.2,
+      "max_ms": 117.8
+    },
+    {
+      "scenario": "admin_overview",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.179,
+      "requests_per_second": 111.4,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 103.5,
+      "p95_ms": 126.0,
+      "max_ms": 128.2
+    },
+    {
+      "scenario": "notifications",
+      "requests": 20,
+      "workers": 12,
+      "seconds": 0.316,
+      "requests_per_second": 63.2,
+      "status": {
+        "200": 20
+      },
+      "p50_ms": 89.3,
+      "p95_ms": 263.8,
+      "max_ms": 314.9
+    },
+    {
+      "scenario": "mixed_reads",
+      "requests": 120,
+      "workers": 12,
+      "seconds": 1.018,
+      "requests_per_second": 117.9,
+      "status": {
+        "200": 120
+      },
+      "p50_ms": 103.5,
+      "p95_ms": 141.9,
+      "max_ms": 185.1
+    },
+    {
+      "scenario": "history_all_pages",
+      "requests": 21,
+      "workers": 1,
+      "seconds": 0.193,
+      "requests_per_second": 108.9,
+      "status": {
+        "200": 21
+      },
+      "p50_ms": 9.3,
+      "p95_ms": 10.1,
+      "max_ms": 11.3
+    },
+    {
+      "scenario": "catalog_all_pages",
+      "requests": 5,
+      "workers": 1,
+      "seconds": 0.033,
+      "requests_per_second": 150.3,
+      "status": {
+        "200": 5
+      },
+      "p50_ms": 6.9,
+      "p95_ms": 7.4,
+      "max_ms": 7.4
+    }
+  ],
+  "scope": "Loopback HTTP with simulated HTTPS proxy; no TLS, external traffic, password hashing or email delivery."
+}

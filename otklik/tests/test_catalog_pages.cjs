@@ -1,8 +1,9 @@
+const CatalogOptions=JSON.parse(require('node:child_process').execFileSync(process.env.OTKLIK_TEST_PYTHON||'python3',['-B','-c','import json,catalog_options; print(json.dumps(catalog_options.public()))'],{cwd:require('node:path').join(__dirname,'..'),encoding:'utf8'}));
 'use strict';
 const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const stub={addEventListener(){},focus(){}};
 let response={profiles:[]};
-const context=vm.createContext({
+const context=vm.createContext({CatalogOptions,
   document:{querySelector:()=>stub,querySelectorAll:()=>[]},window:{},location:{search:''},
   sessionStorage:{getItem:()=>null},Intl,Date,URLSearchParams,
   HttpAPI:{request:async()=>response},

@@ -83,6 +83,12 @@ async function fixture(t, {registerClient=true, name='Тестовый псих�
   const page = await client.newPage(), psyPage = await psy.newPage();
   return {psy,client,page,psyPage,profile,slots,email};
 }
+async function chooseQuestionnaire(page,{topics=['anxiety'],budget='5000'}={}){
+  for(const input of await page.locator('input[name=topic]').all())await input.setChecked(topics.includes(await input.getAttribute('value')));
+  await page.locator(`input[name=budget][value="${budget}"]`).check();
+  await page.locator('input[name=preferences][value=none]').check();
+  await page.locator('#next').click();
+}
 async function bookingDraft(f) {
   await f.page.goto(origin+'/');
   await f.page.evaluate(({profile,slots,key}) => {
@@ -110,7 +116,7 @@ test('questionnaire → registration → booking → confirmation, including mob
   await f.page.locator('[data-action="edit"]').first().click();
   assert.equal(await f.page.locator('input[name=topic][value=anxiety]').isChecked(),true);
   assert.equal(await f.page.locator('input[name=budget][value="5000"]').isChecked(),true);
-  await f.page.locator('input[name="budget"][value="3500"]').check();
+  await f.page.locator('input[name="budget"][value="5000"]').check();
   await f.page.locator('#next').click();
   // Other test profiles must never make this scenario choose a different specialist.
   await f.page.locator(`[data-person="${f.profile.id}"]`).click();
@@ -795,7 +801,7 @@ with database.connect(path) as db:
         else:slot=db.execute('SELECT id FROM slots WHERE profile_id=? AND start_at=?',(profile_id,start.isoformat())).fetchone()[0]
         db.execute('INSERT INTO appointments(id,slot_id,client_id,profile_id,start_at,end_at,price,psychologist_name,status,created_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(ident,slot,client,profile_id,start.isoformat(),end.isoformat(),3000,p['name'],'confirmed',start.isoformat(),prefix+'request'+str(i)))
 print(json.dumps({'past':prefix+'a39'}))`;
-  return JSON.parse(execFileSync('python',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,f.email,prefix,String(future)],{encoding:'utf8'}));
+  return JSON.parse(execFileSync(process.env.OTKLIK_TEST_PYTHON||'python3',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,f.email,prefix,String(future)],{encoding:'utf8'}));
 }
 
 test('meeting pages retry without losing forms and calendar or notification opens an off-page meeting',async t=>{
@@ -895,16 +901,16 @@ with database.connect(path) as db:
             db.execute('INSERT INTO psychologists VALUES(?,?,?,?)',(owner,owner+'@page.invalid','00','unused'))
             db.execute('INSERT INTO profiles VALUES(?,?)',(ident,json.dumps(p)))
             booking.publish(db,p);booking.sync_slots(db,ident,p['slots'])`;
-  execFileSync('python',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,prefix,hide?'1':'0']);
+  execFileSync(process.env.OTKLIK_TEST_PYTHON||'python3',['-B','-c',code,process.env.OTKLIK_TEST_DATABASE,f.profile.id,prefix,hide?'1':'0']);
   return prefix;
 }
 
 test('catalog ranks before pagination, retries a page and ignores old results after changing answers',async t=>{
   const f=await fixture(t),prefix=seedCatalogPages(f);t.after(()=>seedCatalogPages(f,true));
-  async function answers(topic){for(const value of [topic,'5000','any','any','structured']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}}
+  async function answers(topic){await chooseQuestionnaire(f.page,{topics:[topic]});}
   await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();await answers('burnout');
   await f.page.waitForFunction(()=>document.querySelectorAll('[data-person]').length===20);
-  assert.equal(await f.page.locator('[data-person]').first().getAttribute('data-person'),prefix+'39');
+  assert.equal(await f.page.locator('[data-person]').first().getAttribute('data-person'),prefix+'0');
   const route='**/api/profiles?*cursor=*';await f.page.route(route,request=>request.abort('failed'));
   await f.page.locator('[data-action=catalog-more]').click();await f.page.getByText(/Уже загруженные анкеты сохранены/).waitFor();
   assert.equal(await f.page.locator('[data-person]').count(),20);
@@ -930,7 +936,7 @@ test('catalog ranks before pagination, retries a page and ignores old results af
 test('admin outcome filter includes meetings outside the first unfiltered page',async t=>{
   const f=await fixture(t);await confirmed(f);const seeded=seedMeetingPages(f);
   const {execFileSync}=require('node:child_process');
-  execFileSync('python',['-B','-c',`import sys,database,booking
+  execFileSync(process.env.OTKLIK_TEST_PYTHON||'python3',['-B','-c',`import sys,database,booking
 with database.connect(sys.argv[1]) as db:
     db.execute("INSERT INTO appointment_outcomes VALUES(?,'held','client_absent',NULL,'disputed',1,NULL,?)",(sys.argv[2],booking.now()))`,process.env.OTKLIK_TEST_DATABASE,seeded.past]);
   const page=await admin.newPage();t.after(()=>page.close());await page.goto(origin+'/admin#admin-appointments');
@@ -963,7 +969,7 @@ test('catalog safely omits slots that expire while its page is in transit',async
     await route.fulfill({response,body:JSON.stringify({...data,profiles:data.profiles.map(p=>({...p,slots:['2000-01-01T12:00:00+00:00']}))})});
   });
   await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();
-  for(const value of ['anxiety','5000','any','any','gentle']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}
+  await chooseQuestionnaire(f.page);
   await f.page.getByText('Пока нет точного совпадения',{exact:true}).waitFor({timeout:1500});
   assert.equal(await f.page.locator('[data-person]').count(),0);
 });
@@ -1085,7 +1091,7 @@ test('photo resources: catalog uses separate lazy images without changing card l
   const record=(await get(f.client,'/api/profiles?id='+p.id)).profiles[0];
   await f.page.route('**/api/profiles?*',route=>route.fulfill({json:{profiles:Array.from({length:20},(_,i)=>({...record,id:'visual'+i,name:'Психолог '+i})),next_cursor:null}}));
   await f.page.goto(origin+'/');await f.page.locator('[data-start]').first().click();
-  for(const value of ['unknown','5000','any','any','any']){await f.page.locator(`input[value="${value}"]`).check();await f.page.locator('#next').click();}
+  await chooseQuestionnaire(f.page,{topics:['unknown']});
   await f.page.locator('[data-person]').first().waitFor();
   assert.equal(await f.page.locator('.cards img').count(),20);
   const state=await f.page.locator('.cards img').evaluateAll(images=>images.map(image=>({loading:image.loading,src:image.getAttribute('src'),complete:image.complete,natural:image.naturalWidth,top:image.getBoundingClientRect().top})));
@@ -1096,4 +1102,62 @@ test('photo resources: catalog uses separate lazy images without changing card l
   await capture(f.page,'photo-catalog-mobile.png',false);
   await f.page.locator('.cards img').last().scrollIntoViewIfNeeded();
   await f.page.waitForFunction(()=>[...document.querySelectorAll('.cards img')].at(-1)?.naturalWidth>0);
+});
+
+test('psychologist registration waits for code, survives reload and corrects the email on mobile',async t=>{
+  const context=await newTestContext({viewport:{width:390,height:844}}),page=await context.newPage();t.after(()=>context.close());
+  const email=`pending-${randomUUID()}@test.invalid`,corrected=`correct-${randomUUID()}@test.invalid`;
+  await page.goto(origin+'/psychologist#register');await page.locator('#auth').waitFor({state:'visible'});
+  await page.locator('#email').fill(email);await page.locator('#password').fill('new-psychologist-password');await page.locator('#auth-submit').click();
+  await page.waitForURL('**/registration#role=psychologist');await page.locator('#registration-content').waitFor({state:'visible'});
+  assert.equal((await context.request.get(origin+'/api/psychologist/me')).status(),401);
+  assert.equal(await page.locator('#registration-resend').isDisabled(),true);
+  const old=registrationCode(email,'psychologist');
+  await page.locator('#registration-code').fill(old==='000000'?'111111':'000000');await page.locator('#registration-confirm').click();
+  await page.locator('#registration-code[aria-invalid="true"]').waitFor();
+  await page.reload();await page.locator('#registration-email').getByText(email,{exact:true}).waitFor();
+  await page.locator('#registration-edit').click();await page.locator('#registration-new-email').fill(corrected);
+  await page.locator('#registration-email-form').getByRole('button',{name:'Отправить код на этот адрес',exact:true}).click();
+  await page.locator('#registration-email').getByText(corrected,{exact:true}).waitFor();
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await capture(page,'registration-code-mobile.png');
+  await page.locator('#registration-code').fill(registrationCode(corrected,'psychologist'));await page.locator('#registration-confirm').click();
+  await page.locator('#workspace').waitFor({state:'visible'});assert.equal((await get(context,'/api/psychologist/me')).email,corrected);
+});
+
+test('expanded topics and optional specialist preferences filter accurately and preserve old answers',async t=>{
+ const topics=['anxiety','boundaries','sleep'];
+ const f=await fixture(t,{name:'Подходящий специалист',topics,age:35});
+ const older=await fixture(t,{name:'Другой возраст',topics,age:55});
+ const partial=await fixture(t,{name:'Другая специализация',topics:['anxiety'],age:35});
+ await f.page.goto(origin+'/');
+ await f.page.evaluate(()=>sessionStorage.setItem('otklik-flow-answers',JSON.stringify({topic:'anxiety',budget:'7000',gender:'any',time:'day',age:'30_39'})));
+ await f.page.reload();await f.page.locator('[data-start]').first().click();
+ assert.equal(await f.page.locator('input[name=topic][value=anxiety]').isChecked(),true);
+ assert.equal(await f.page.locator('input[name=preferences][value=custom]').isChecked(),true);
+ assert.equal(await f.page.locator('input[name=time][value=day]').isChecked(),true);
+ assert.equal(await f.page.locator('input[name=style]').count(),0);
+ assert.equal(await f.page.locator('input[name=budget]:checked').count(),0);
+ await f.page.locator('input[name=budget][value=\"5000\"]').check();
+ await f.page.locator('input[name=topic][value=boundaries]').check();
+ await f.page.locator('#next').click();await f.page.locator(`[data-person="${f.profile.id}"]`).waitFor();
+ assert.equal(await f.page.locator(`[data-person="${older.profile.id}"]`).count(),0);
+ assert.equal(await f.page.locator(`[data-person="${partial.profile.id}"]`).count(),0);
+ await f.page.locator(`[data-person="${f.profile.id}"]`).click();
+ await f.page.locator('[data-time="17:30"]').waitFor({state:'visible'});
+ await f.page.locator('[data-action=results]').click();await f.page.locator('[data-action=edit]').first().click();
+ await f.page.locator('input[name=preferences][value=none]').check();
+ assert.equal(await f.page.locator('#specialist-preferences').isVisible(),false);
+ await f.page.locator('#next').click();await f.page.locator(`[data-person="${older.profile.id}"]`).waitFor();
+ assert.equal(await f.page.locator(`[data-person="${partial.profile.id}"]`).count(),0);
+ await f.page.locator('[data-action=edit]').first().click();await f.page.locator('input[name=preferences][value=custom]').check();
+ assert.equal(await f.page.locator('input[name=age][value="30_39"]').isChecked(),true);
+ await f.page.locator('input[name=topic][value=unknown]').check();
+ assert.equal(await f.page.locator('input[name=topic]:checked').count(),1);
+ await f.page.locator('input[name=topic][value=anxiety]').check();
+ assert.equal(await f.page.locator('input[name=topic][value=unknown]').isChecked(),false);
+ await f.page.locator('input[name=time][value=evening]').check();
+ assert.equal(await f.page.locator('input[name=time]:checked').count(),2);
+ await f.page.setViewportSize({width:390,height:844});
+ assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await capture(f.page,'expanded-preferences-mobile.png');
 });

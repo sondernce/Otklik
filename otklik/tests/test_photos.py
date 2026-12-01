@@ -159,7 +159,7 @@ class PhotoTest(unittest.TestCase):
         with server.connection() as db:
             self.assertEqual(json.loads(db.execute('SELECT data FROM profiles WHERE id=?', (p['id'],)).fetchone()[0])['photo'], legacy)
             self.assertEqual(booking.publication(db, p['id'])['photo'], legacy)
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 10)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], server.database.SCHEMA_VERSION)
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
 
     def test_new_upload_limits_urls_and_bad_data_are_rejected_without_mutation(self):

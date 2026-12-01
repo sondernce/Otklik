@@ -24,7 +24,7 @@ class IntegrationTest(unittest.TestCase):
     action = test_changes.ChangesTest.action
 
     def test_pages_load_their_public_dependencies_and_keep_sources_private(self):
-        for page in ('/', '/client', '/psychologist', '/admin', '/documents.html'):
+        for page in ('/', '/client', '/psychologist', '/admin', '/registration', '/documents.html'):
             code, html = self.request('anonymous', 'GET', page)
             self.assertEqual(code, 200)
             for asset in re.findall(rb'(?:href|src)="(/static/[^\"]+)"', html):

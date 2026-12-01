@@ -14,7 +14,7 @@ const notices=CommunicationUI.mountNotifications(find('client-notifications'),'c
   else {const card=find('client-appointments').querySelector(`[data-appointment="${CSS.escape(item.target_id)}"]`);if(!card)throw Error('Встреча не найдена. Обновите кабинет.');card.tabIndex=-1;card.focus();card.scrollIntoView({block:'nearest'});}
 });
 let registrationKey=crypto.randomUUID();
-let mode = 'register', user = null, draft = null, sessionEpoch=0, appointmentLoad=0;
+let mode = 'register', user = null, draft = null, sessionEpoch=0, appointmentLoad=0, calendarLoad=0,calendarBusy=false,calendarError='';
 function currentSession(){const epoch=sessionEpoch;return()=>epoch===sessionEpoch&&user!==null;}
 function clearWorkspace(){
   user=null;accountManagement.stop();emailAccess.stop();CommunicationUI.reset('client');

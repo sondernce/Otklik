@@ -91,8 +91,9 @@ class PaginationTest(unittest.TestCase):
                 p['price']=3000+i;p['style']='structured' if i==39 else 'gentle'
                 booking.publish(db,p)
         items=self.pages('anonymous','/api/profiles','profiles',limit=3,style='structured',budget='5000',time='any',topic='anxiety',gender='any')
-        self.assertEqual(len(items),40);self.assertEqual(items[0]['id'],'profile39')
-        self.assertEqual([item['price'] for item in items[1:]],sorted(item['price'] for item in items[1:]))
+        self.assertEqual(len(items),40);self.assertEqual(items[0]['id'],'profile0')
+        self.assertEqual([item['price'] for item in items],sorted(item['price'] for item in items))
+        self.assertEqual(items,self.pages('anonymous','/api/profiles','profiles',limit=3,budget='5000',time='any',topic='anxiety',gender='any'))
         self.assertEqual(self.get('anonymous','/api/profiles',budget=2999)[1]['profiles'],[])
         code,detail=self.get('anonymous','/api/profiles',id='profile39')
         self.assertEqual(code,200);self.assertEqual(len(detail['profiles']),1)
@@ -104,6 +105,30 @@ class PaginationTest(unittest.TestCase):
             for params in ({'limit':'0'},{'limit':'101'},{'cursor':'bad'},{'unknown':'value'}):
                 self.assertEqual(self.get(who,route,**params)[0],400,(route,params))
             self.assertEqual(self.request(who,'GET',route+'?limit=2&limit=3')[0],400)
+
+    def test_multiple_topics_age_and_times_apply_before_pagination(self):
+        from datetime import datetime
+        day=datetime.fromisoformat(self.future).strftime('%Y-%m-%d')
+        with server.connection() as db:
+            for index in range(40):
+                p=json.loads(db.execute('SELECT data FROM profiles WHERE id=?',(f'profile{index}',)).fetchone()[0])
+                approved=p|{'age':35 if index>=35 else 25,'topics':['anxiety','boundaries','sleep'] if index>=35 else ['anxiety'],'price':3000+index}
+                booking.publish(db,approved)
+                booking.sync_slots(db,p['id'],[day+'T17:30:00+03:00'])
+                p.update(age=60,topics=['loss']);db.execute('UPDATE profiles SET data=? WHERE id=?',(json.dumps(p),p['id']))
+        params={'topics':'anxiety,boundaries','age':'30_39','time':'morning,day','limit':2}
+        items=self.pages('anonymous','/api/profiles','profiles',**params)
+        self.assertEqual([item['id'] for item in items],[f'profile{i}' for i in range(35,40)])
+        self.assertTrue(all(item['age']==35 for item in items))
+        self.assertEqual(self.get('anonymous','/api/profiles',**(params|{'age':'under30'}))[1]['profiles'],[])
+        self.assertEqual(self.get('anonymous','/api/profiles',**(params|{'time':'morning,evening'}))[1]['profiles'],[])
+        _,first=self.get('anonymous','/api/profiles',**params)
+        self.assertEqual(self.get('anonymous','/api/profiles',**(params|{'age':'any','cursor':first['next_cursor']}))[0],400)
+
+    def test_combined_catalog_filters_reject_ambiguous_values(self):
+        for params in ({'topics':'anxiety,no-topic'},{'topics':'unknown,anxiety'},{'topics':''},
+                       {'topics':'anxiety','topic':'self'},{'time':'any,day'},{'age':'child'}):
+            self.assertEqual(self.get('anonymous','/api/profiles',**params)[0],400,params)
 
     def test_calendar_includes_reserved_destination_outside_original_period(self):
         from datetime import datetime,timedelta
@@ -140,10 +165,10 @@ class PaginationTest(unittest.TestCase):
         self.assertEqual(self.get('anonymous','/api/profiles',limit=5,cursor=first['next_cursor'])[0],409)
         self.assertEqual(self.get('anonymous','/api/profiles',limit=5,gender='male',cursor=first['next_cursor'])[0],400)
 
-    def test_catalog_uses_approved_filters_and_inclusive_moscow_time_boundaries(self):
+    def test_catalog_uses_approved_filters_and_half_open_moscow_time_boundaries(self):
         from datetime import datetime,timedelta
         day=(datetime.fromisoformat(self.future)+timedelta(days=1)).strftime('%Y-%m-%d')
-        values=[day+'T'+time+':00+03:00' for time in ('11:59','12:00','17:00','17:01','18:00','21:00','21:01')]
+        values=[day+'T'+time+':00+03:00' for time in ('05:59','06:00','11:59','12:00','17:30','17:59','18:00','23:59','00:00')]
         # Test one boundary at a time because neighbouring one-minute starts would overlap.
         for index,value in enumerate(values):
             with server.connection() as db:
@@ -153,7 +178,7 @@ class PaginationTest(unittest.TestCase):
                 # A private draft cannot change public filtering.
                 profile.update(gender='female',topics=['self'],price=500)
                 db.execute('UPDATE profiles SET data=? WHERE id=?',(json.dumps(profile),profile['id']))
-            for period,expected in [('day',index in (1,2)),('evening',index in (4,5))]:
+            for period,expected in [('morning',index in (1,2)),('day',index in (3,4,5)),('evening',index in (6,7)),('morning,evening',index in (1,2,6,7))]:
                 code,result=self.get('anonymous','/api/profiles',gender='male',topic='burnout',budget='2500',time=period,limit=1)
                 self.assertEqual(code,200,result)
                 self.assertEqual(bool(result['profiles']),expected,(value,period))
@@ -176,10 +201,11 @@ class PaginationTest(unittest.TestCase):
         import catalog,paged_views
         with server.connection() as db:
             before=db.total_changes
+            schema=db.execute('PRAGMA user_version').fetchone()[0]
             paged_views.listing(db,'client','client0',{'limit':'1'})
             catalog.listing(db,{'limit':'1'})
             self.assertEqual(db.total_changes,before)
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],10)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],schema)
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
             self.assertEqual(db.execute('SELECT count(*) FROM appointments').fetchone()[0],80)
 

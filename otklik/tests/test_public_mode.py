@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import re
 import selectors
 import signal
 import socket
@@ -56,6 +57,18 @@ class PublicHTTPTest(unittest.TestCase):
             self.assertEqual(code,200,body)
             for flag in ('; Secure','; HttpOnly','; SameSite=Strict','; Path=/'):
                 self.assertIn(flag,cookie)
+            if body.get('verification_required'):
+                pending=cookie.split(';')[0]
+                self.assertEqual(self.proxy(path=f'/api/{role}/me',cookie=pending)[0],401)
+                self.assertEqual(self.proxy(path=f'/api/{role}/registration/status',cookie=pending)[0],200)
+                with server.connection() as db:
+                    mail=db.execute('SELECT q.body,q.transport FROM pending_registrations p JOIN mail_outbox q ON q.id=p.mail_id WHERE p.role=? AND p.email=?',(role,data['email'])).fetchone()
+                self.assertEqual(mail['transport'],'local')
+                code_value=re.search(r'Код подтверждения: (\d{6})',mail['body'])[1]
+                code,body,cookie=self.proxy('POST',f'/api/{role}/registration/confirm',{'code':code_value},cookie=pending)
+                self.assertEqual(code,200,body)
+                for flag in ('; Secure','; HttpOnly','; SameSite=Strict','; Path=/'):self.assertIn(flag,cookie)
+                self.assertEqual(self.proxy(path=f'/api/{role}/me',cookie=cookie.split(';')[0])[0],200)
             cleared = self.proxy('POST',logout,{},cookie=cookie.split(';')[0])
             self.assertEqual(cleared[0],200,cleared[1])
             self.assertIn('Max-Age=0',cleared[2]); self.assertIn('; Secure',cleared[2])
@@ -63,7 +76,7 @@ class PublicHTTPTest(unittest.TestCase):
             mails = db.execute('SELECT body,transport FROM mail_outbox').fetchall()
         self.assertEqual(len(mails),2)
         for mail in mails:
-            self.assertIn('https://example.test/account-access#',mail[0])
+            self.assertEqual(mail[0],'')
             self.assertEqual(mail[1],'local')
 
     def test_public_requests_require_canonical_host_origin_and_proxy(self):
@@ -96,6 +109,12 @@ class PublicHTTPTest(unittest.TestCase):
         with patch.object(server.email_access,'request_reset',return_value={'ok':True}) as reset:
             self.assertEqual(self.proxy('POST','/api/client/password/request-reset',{'email':'x@test.invalid'})[0],200)
             self.assertEqual(reset.call_args.args[3],'203.0.113.1')
+
+    def test_registration_throttling_uses_visitor_ip(self):
+        self.public()
+        with patch.object(server.registration,'start',return_value=(200,{'verification_required':True},None)) as start:
+            self.assertEqual(self.proxy('POST','/api/client/register',{'email':'new@test.invalid'})[0],200)
+            self.assertEqual(start.call_args.args[3],'203.0.113.1')
 
     def test_overload_and_body_timeout_release_capacity(self):
         self.http.shutdown(); self.http.server_close()

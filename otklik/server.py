@@ -303,6 +303,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_request(self):
         path = urlsplit(self.path).path
+        if path == '/static/js/catalog-options.js':
+            return self.send(200,('window.CatalogOptions='+json.dumps(catalog_options.public(),ensure_ascii=False)+';').encode(),content_type='text/javascript; charset=utf-8')
+        if path in ('/api/client/registration/status','/api/psychologist/registration/status'):
+            return self.registration_request(path)
         if path.startswith('/api/photos/'):
             match = photos.ROUTE.fullmatch(path)
             if not match or urlsplit(self.path).query:
@@ -675,10 +679,10 @@ class Handler(BaseHTTPRequestHandler):
         key=registration.token(self.headers.get('Cookie',''),role)
         if action=='register':self.check_login_limit(role,data.get('email'),True)
         with connection() as db:
-            if action=='register':code,result,cookie=registration.start(db,role,data,self.client_address[0],self.email_origin())
+            if action=='register':code,result,cookie=registration.start(db,role,data,self.remote_ip,self.email_origin())
             elif action=='status':code,result,cookie=registration.status(db,role,key)
             elif action=='confirm':code,result,cookie=registration.confirm(db,role,key,data.get('code'),access.token(self.headers.get('Cookie',''),role))
-            else:code,result,cookie=registration.update(db,role,key,self.client_address[0],self.email_origin(),data.get('email') if action=='change-email' else None)
+            else:code,result,cookie=registration.update(db,role,key,self.remote_ip,self.email_origin(),data.get('email') if action=='change-email' else None)
         return self.send(code,result,cookie)
 
     def email_origin(self):
