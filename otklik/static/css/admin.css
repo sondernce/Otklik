@@ -314,3 +314,7 @@
 .admin-page .metric-dialog-heading .text-button { border: 0; background: transparent; text-decoration: none; color: #536477; }
 
 #admin-accounts button.danger { background: #FBEBEB; color: #B84E4E; border-color: #E0E4EB; }
+
+.admin-page .profile-search{flex:1;min-width:220px}.admin-page #profile-search-form{flex-wrap:wrap}.admin-page #profiles-more{margin-top:12px}@media(max-width:540px){.admin-page #profile-search-form label{flex-basis:100%}.admin-page #profile-search-form button{flex:1}}
+
+.admin-page .profile-item{min-width:0;overflow-wrap:anywhere}.admin-page .profile-item small{display:block;white-space:normal;overflow-wrap:anywhere}

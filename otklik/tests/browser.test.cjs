@@ -1161,3 +1161,64 @@ test('expanded topics and optional specialist preferences filter accurately and 
  assert.ok(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await capture(f.page,'expanded-preferences-mobile.png');
 });
+
+test('admin profile search, hidden filter and additional pages',async t=>{
+ const f=await fixture(t,{registerClient:false});
+ const prefix='list'+randomUUID().replaceAll('-','');
+ require('node:child_process').execFileSync(process.env.OTKLIK_TEST_PYTHON||'python3',['-B','-c',`import sys,json,database
+with database.connect(sys.argv[1]) as db:
+ p=json.loads(db.execute('SELECT data FROM profiles WHERE id=?',(sys.argv[2],)).fetchone()[0])
+ for i in range(23):
+  q=dict(p,id=sys.argv[3]+str(i),name='Тестовый Поиск '+str(i),status='approved',hidden=i==0)
+  db.execute('INSERT INTO profiles VALUES (?,?)',(q['id'],json.dumps(q)))`,process.env.OTKLIK_TEST_DATABASE,f.profile.id,prefix]);
+ const page=await admin.newPage();t.after(()=>page.close());
+ await page.goto(origin+'/admin#profiles');
+ await page.locator('#status-filter').selectOption('all');
+ await page.locator('#profile-query').fill('ТЕСТОВЫЙ ПОИСК');
+ await page.locator('#profile-search-form button[type="submit"]').click();
+ await page.waitForFunction(()=>document.querySelectorAll('#profiles .profile-item').length===20);
+ let failMore=true;
+ await page.route('**/api/admin/profiles?*',async route=>{
+  if(failMore&&new URL(route.request().url()).searchParams.has('cursor')){failMore=false;await route.abort();}else await route.continue();
+ });
+ await page.locator('#profiles-more').click();
+ await page.waitForFunction(()=>document.querySelector('#profiles-status').textContent.includes('повторить'));
+ assert.equal(await page.locator('#profiles .profile-item').count(),20);
+ await page.locator('#profiles-more').click();
+ await page.waitForFunction(()=>document.querySelectorAll('#profiles .profile-item').length===23);
+ await page.unroute('**/api/admin/profiles?*');
+ await page.locator('#status-filter').selectOption('hidden');
+ await page.waitForFunction(()=>document.querySelectorAll('#profiles .profile-item').length===1);
+ await page.locator('#profiles .profile-item').click();
+ assert.match(await page.locator('#detail').innerText(),/Тестовый Поиск 0/);
+ await capture(page,'admin-profile-search-desktop.png');
+ await page.locator('#profile-query').fill('такого психолога нет');
+ await page.locator('#profile-search-form button[type="submit"]').click();
+ await page.waitForFunction(()=>document.querySelector('#profiles').textContent.includes('Анкет по этим условиям нет'));
+ await page.setViewportSize({width:390,height:844});
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ await capture(page,'admin-profile-search-mobile.png');
+});
+
+test('late admin profile search cannot replace a newer filter',async t=>{
+ const f=await fixture(t,{registerClient:false});
+ const page=await admin.newPage();t.after(()=>page.close());
+ await page.goto(origin+'/admin#profiles');
+ await page.locator('#profiles-status').getByText('Все подходящие анкеты загружены.',{exact:true}).waitFor();
+ let release,seen;
+ const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>seen=resolve);
+ await page.route('**/api/admin/profiles?*',async route=>{
+  if(new URL(route.request().url()).searchParams.get('q')==='старый запрос'){seen();await gate;}
+  await route.continue();
+ });
+ await page.locator('#profile-query').fill('старый запрос');
+ await page.locator('#profile-search-form button[type="submit"]').click();
+ await started;
+ await page.locator('#profile-query').fill('новый запрос');
+ await page.locator('#profile-search-form button[type="submit"]').click();
+ await page.waitForFunction(()=>document.querySelector('#profiles-status').textContent==='Все подходящие анкеты загружены.');
+ release();
+ await page.waitForResponse(response=>response.url().includes('/api/admin/profiles?')&&new URL(response.url()).searchParams.get('q')==='старый запрос');
+ assert.equal(await page.locator('#profile-query').inputValue(),'новый запрос');
+ assert.equal(await page.locator('#profiles .profile-item').count(),0);
+});

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, parse_qs
 import booking
 import communications
 import notifications
+import admin_profiles
 import client_profiles
 import video_links
 import web_assets
@@ -374,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(401, {'error': 'Войдите в кабинет.'})
             with connection() as db:
                 if private:
-                    result = {'profiles':[photos.present(decorate(json.loads(row[0]), db), 'admin') for row in db.execute('SELECT data FROM profiles ORDER BY rowid DESC')]}
+                    result = admin_profiles.listing(db,self.query_params(),decorate)
                 else:
                     result = catalog.listing(db,self.query_params())
             return self.send(200, result)
